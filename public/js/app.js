@@ -370,6 +370,278 @@ const utils = {
     return match && match[1] ? match[1] : null;
   },
 
+  decodeHtmlEntities(str) {
+    if (!str) return '';
+    return String(str)
+      .replace(/&amp;/gi, '&')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&nbsp;/gi, ' ');
+  },
+
+  parseHtmlTagAttributes(attrStr) {
+    const attrs = {};
+    if (!attrStr) return attrs;
+    const attrRegex = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    let m;
+    while ((m = attrRegex.exec(attrStr)) !== null) {
+      const key = m[1].toLowerCase();
+      const val = m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : (m[4] !== undefined ? m[4] : ''));
+      attrs[key] = utils.decodeHtmlEntities(val);
+    }
+    return attrs;
+  },
+
+  // 課題説明文・講義ページなどのHTML本文から保存対象のPDF・ファイル・動画を抽出
+  extractSavableMediaFromHtml(html, options = {}) {
+    const files = [];
+    const videos = [];
+    const mediaObjects = [];
+    if (!html || typeof html !== 'string') {
+      return { files, videos, mediaObjects };
+    }
+
+    const defaultCourseId = options.defaultCourseId || '';
+    const fallbackPrefix = String(options.fallbackPrefix || '').trim();
+    const seenFileKeys = new Set();
+    const seenYtIds = new Set();
+    const seenMediaObjIds = new Set();
+
+    const downloadableUrlExtRegex = /\.(pdf|zip|docx?|pptx?|xlsx?|csv|txt|mp4|mov|mkv|webm|m4v|m4a|mp3|wav|png|jpe?g|gif|webp)(?:[?#]|$)/i;
+
+    const pushFile = (entry) => {
+      const key = entry.id ? `id:${entry.id}` : `url:${entry.url}`;
+      if (!entry.id && !entry.url) return;
+      if (seenFileKeys.has(key)) return;
+      seenFileKeys.add(key);
+      files.push(entry);
+    };
+
+    const pushVideo = (url, title) => {
+      const ytId = utils.extractYouTubeVideoId(url);
+      if (!ytId || seenYtIds.has(ytId)) return;
+      seenYtIds.add(ytId);
+      const cleanTitle = utils.normalizeFileName(title || fallbackPrefix || 'YouTube動画', 'YouTube動画');
+      videos.push({ url, title: cleanTitle, ytId });
+    };
+
+    const pushMediaObject = (entryId, title, courseId) => {
+      if (!entryId || seenMediaObjIds.has(entryId)) return;
+      seenMediaObjIds.add(entryId);
+      mediaObjects.push({
+        entryId,
+        title: utils.normalizeFileName(title || fallbackPrefix || `講義メディア (${entryId})`, `講義メディア (${entryId})`),
+        courseId: courseId || defaultCourseId
+      });
+    };
+
+    const buildCanvasFileUrl = (rawUrl, fileId, verifier, courseId, name) => {
+      if (rawUrl && /^https?:\/\//i.test(rawUrl)) {
+        return rawUrl;
+      }
+      const params = [`id=${encodeURIComponent(fileId)}`];
+      if (verifier) params.push(`verifier=${encodeURIComponent(verifier)}`);
+      if (courseId) params.push(`courseId=${encodeURIComponent(courseId)}`);
+      if (name) params.push(`name=${encodeURIComponent(name)}`);
+      return `/api/files/download?${params.join('&')}`;
+    };
+
+    const extractUrlBasename = (urlStr) => {
+      try {
+        const u = new URL(urlStr, 'http://localhost');
+        const seg = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || '');
+        return seg;
+      } catch (_) {
+        return '';
+      }
+    };
+
+    // 1. <iframe> の埋め込み動画（YouTube / Canvas media_attachments_iframe / media_objects_iframe）
+    const iframeRegex = /<iframe\b([^>]*)>/gi;
+    let match;
+    while ((match = iframeRegex.exec(html)) !== null) {
+      const attrs = utils.parseHtmlTagAttributes(match[1]);
+      const src = (attrs.src || '').trim();
+      if (!src) continue;
+      const rawTitle = (attrs.title || '').replace(/のビデオプレーヤー.*$/i, '').trim();
+
+      const ytId = utils.extractYouTubeVideoId(src);
+      if (ytId) {
+        pushVideo(`https://www.youtube.com/watch?v=${ytId}`, rawTitle || fallbackPrefix || 'YouTube動画');
+        continue;
+      }
+
+      const attMatch = src.match(/media_attachments_iframe\/(\d+)/);
+      if (attMatch) {
+        const attachmentId = attMatch[1];
+        const vMatch = src.match(/[?&]verifier=([a-zA-Z0-9\-_]+)/);
+        const verifier = vMatch ? vMatch[1] : '';
+        const cMatch = src.match(/\/courses\/(\d+)/);
+        const cid = cMatch ? cMatch[1] : defaultCourseId;
+        let name = utils.normalizeFileName(rawTitle || fallbackPrefix || `講義動画 (${attachmentId})`, `講義動画 (${attachmentId})`);
+        if (!/\.(mp4|webm|mov|mkv|m4v)$/i.test(name)) name += '.mp4';
+        pushFile({
+          id: attachmentId,
+          name,
+          url: buildCanvasFileUrl('', attachmentId, verifier, cid, name),
+          courseId: cid
+        });
+        continue;
+      }
+
+      const objMatch = src.match(/media_objects_iframe\/(m-[a-zA-Z0-9\-_]+)/);
+      if (objMatch) {
+        const cMatch = src.match(/\/courses\/(\d+)/);
+        const cid = cMatch ? cMatch[1] : defaultCourseId;
+        pushMediaObject(objMatch[1], rawTitle || fallbackPrefix || `講義メディア (${objMatch[1]})`, cid);
+      }
+    }
+
+    // 2. <video> / <audio> / <source> タグの直接メディア
+    const mediaTagRegex = /<(video|audio|source)\b([^>]*)>/gi;
+    while ((match = mediaTagRegex.exec(html)) !== null) {
+      const tagName = match[1].toLowerCase();
+      const attrs = utils.parseHtmlTagAttributes(match[2]);
+      const src = (attrs.src || '').trim();
+      if (!src || src.startsWith('data:') || src.startsWith('blob:')) continue;
+      const rawTitle = (attrs.title || '').trim();
+      const defaultExt = tagName === 'audio' ? '.mp3' : '.mp4';
+
+      const fMatch = src.match(/\/files\/(\d+)/);
+      if (fMatch) {
+        const fileId = fMatch[1];
+        const vMatch = src.match(/[?&]verifier=([a-zA-Z0-9\-_]+)/);
+        const verifier = vMatch ? vMatch[1] : '';
+        const cMatch = src.match(/\/courses\/(\d+)/);
+        const cid = cMatch ? cMatch[1] : defaultCourseId;
+        let name = utils.normalizeFileName(rawTitle || fallbackPrefix || `media_${fileId}`, `media_${fileId}`);
+        if (!utils.extractCleanExtension(name)) name += defaultExt;
+        pushFile({
+          id: fileId,
+          name,
+          url: buildCanvasFileUrl(src, fileId, verifier, cid, name),
+          courseId: cid
+        });
+      } else if (/^https?:\/\//i.test(src)) {
+        const baseName = extractUrlBasename(src);
+        let name = utils.normalizeFileName(rawTitle || baseName || fallbackPrefix || 'media', 'media');
+        if (!utils.extractCleanExtension(name)) name += utils.extractCleanExtension(baseName) || defaultExt;
+        pushFile({
+          id: null,
+          name,
+          url: src,
+          courseId: defaultCourseId
+        });
+      }
+    }
+
+    // 3. <a> リンク（Canvas添付ファイル / 直接PDF・動画・資料URL / YouTubeリンク）
+    const anchorRegex = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+    while ((match = anchorRegex.exec(html)) !== null) {
+      const attrs = utils.parseHtmlTagAttributes(match[1]);
+      const href = (attrs.href || '').trim();
+      const endpoint = (attrs['data-api-endpoint'] || '').trim();
+      const returnType = (attrs['data-api-returntype'] || '').trim();
+      const className = attrs.class || '';
+      const titleAttr = (attrs.title || '').trim();
+      const text = utils.stripHtml(match[2] || '').trim();
+      const endpointOrHref = endpoint || href;
+
+      if (!endpointOrHref || endpointOrHref.startsWith('#') || endpointOrHref.startsWith('javascript:') || endpointOrHref.startsWith('mailto:')) {
+        continue;
+      }
+
+      // YouTubeリンク
+      if (utils.extractYouTubeVideoId(href)) {
+        pushVideo(href, text || titleAttr || fallbackPrefix || 'YouTube動画');
+        continue;
+      }
+
+      // Canvas 内部ファイルリンク
+      const fMatch = endpointOrHref.match(/\/files\/(\d+)/) || href.match(/\/files\/(\d+)/);
+      const isCanvasFile = Boolean(fMatch) || returnType === 'File' || /\binstructure_file_link\b/.test(className);
+
+      if (isCanvasFile) {
+        const fileId = fMatch ? fMatch[1] : null;
+        const vMatch = href.match(/[?&]verifier=([a-zA-Z0-9\-_]+)/);
+        const verifier = vMatch ? vMatch[1] : '';
+        const cMatch = endpointOrHref.match(/\/courses\/(\d+)/) || href.match(/\/courses\/(\d+)/);
+        const cid = cMatch ? cMatch[1] : defaultCourseId;
+
+        const textExt = utils.extractCleanExtension(text);
+        const titleExt = utils.extractCleanExtension(titleAttr);
+        const hrefExt = utils.extractCleanExtension(href);
+
+        let candidateName = textExt
+          ? utils.extractCleanFileNameFromText(text, text)
+          : (titleExt ? utils.extractCleanFileNameFromText(titleAttr, titleAttr) : (text || titleAttr || extractUrlBasename(href) || ''));
+        candidateName = utils.normalizeFileName(candidateName, fileId ? `file_${fileId}` : 'download');
+        if (!utils.extractCleanExtension(candidateName) && hrefExt) {
+          candidateName += hrefExt;
+        }
+
+        if (fileId || /^https?:\/\//i.test(href)) {
+          pushFile({
+            id: fileId,
+            name: candidateName,
+            url: fileId ? buildCanvasFileUrl(href, fileId, verifier, cid, candidateName) : href,
+            courseId: cid
+          });
+        }
+        continue;
+      }
+
+      // 外部の直接ダウンロード可能なファイル/動画リンク
+      if (/^https?:\/\//i.test(href) && downloadableUrlExtRegex.test(href)) {
+        const baseName = extractUrlBasename(href);
+        const hrefExt = utils.extractCleanExtension(href);
+        const textExt = utils.extractCleanExtension(text);
+        const titleExt = utils.extractCleanExtension(titleAttr);
+        let candidateName = textExt
+          ? utils.extractCleanFileNameFromText(text, text)
+          : (titleExt ? utils.extractCleanFileNameFromText(titleAttr, titleAttr) : (text || titleAttr || baseName || 'download'));
+        candidateName = utils.normalizeFileName(candidateName, baseName || 'download');
+        if (!utils.extractCleanExtension(candidateName) && hrefExt) {
+          candidateName += hrefExt;
+        }
+        pushFile({
+          id: null,
+          name: candidateName,
+          url: href,
+          courseId: defaultCourseId
+        });
+      }
+    }
+
+    // 4. タグ外のプレーンテキストURL（YouTube URL / 直接PDF・動画URL）
+    const plainText = utils.decodeHtmlEntities(
+      html
+        .replace(/<a\b[^>]*>[\s\S]*?<\/a>/gi, ' ')
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+    );
+    const plainUrlRegex = /https?:\/\/[^\s<>"'()]+/gi;
+    while ((match = plainUrlRegex.exec(plainText)) !== null) {
+      const rawUrl = match[0].replace(/[.,;!?]+$/, '');
+      if (utils.extractYouTubeVideoId(rawUrl)) {
+        pushVideo(rawUrl, fallbackPrefix || 'YouTube動画');
+      } else if (downloadableUrlExtRegex.test(rawUrl)) {
+        const baseName = extractUrlBasename(rawUrl) || 'download';
+        pushFile({
+          id: null,
+          name: utils.normalizeFileName(baseName, 'download'),
+          url: rawUrl,
+          courseId: defaultCourseId
+        });
+      }
+    }
+
+    return { files, videos, mediaObjects };
+  },
+
   formatHtmlWithLinks(html) {
     if (!html) return '';
     // プレーンテキストで書かれたURLを検出して美しいリンクに変換
@@ -618,7 +890,13 @@ const downloadManager = {
   init() {
     this.btn = document.getElementById('btn-download-manager');
     this.badge = document.getElementById('download-count-badge');
-    this.btnProgressBar = document.getElementById('dl-btn-progressbar');
+    this.progressRing = document.getElementById('dl-progress-ring');
+    this.progressArc = document.getElementById('dl-progress-arc');
+    this._ringCircumference = 2 * Math.PI * 17.5;
+    if (this.progressArc) {
+      this.progressArc.style.strokeDasharray = `${this._ringCircumference.toFixed(2)}`;
+      this.progressArc.style.strokeDashoffset = `${this._ringCircumference.toFixed(2)}`;
+    }
     this.panel = document.getElementById('download-panel');
     this.closeBtn = document.getElementById('btn-close-download-panel');
     this.clearBtn = document.getElementById('btn-clear-downloads');
@@ -726,41 +1004,56 @@ const downloadManager = {
       window.desktopAPI.setDownloadsActive(hasActive);
     }
 
-    // バッジ更新（見切れ防止・数字バッジまたはアクティブインジケータ）
+    // バッジ更新（見切れ防止・数字バッジ）
     if (this.badge) {
       if (hasActive) {
         this.badge.hidden = false;
         this.badge.textContent = activeJobs.length;
-        this.badge.classList.add('pulse');
       } else {
         this.badge.hidden = true;
-        this.badge.classList.remove('pulse');
       }
     }
 
-    // ボタンのスタイルとインライン進捗バー更新
+    // ボタンのスタイルと円形プログレスリング更新
+    const justCompleted = !hasActive && this._wasActive && completedJobs.length > 0;
     if (this.btn) {
       this.btn.classList.toggle('is-active', hasActive);
-
-      // ダウンロード完了時の成功フィードバック演出
-      if (!hasActive && this._wasActive && completedJobs.length > 0) {
+      if (hasActive) {
+        if (this._completedTimer) {
+          clearTimeout(this._completedTimer);
+          this._completedTimer = null;
+        }
+        this.btn.classList.remove('is-completed');
+      } else if (justCompleted) {
         this.btn.classList.add('is-completed');
-        setTimeout(() => {
+        if (this._completedTimer) clearTimeout(this._completedTimer);
+        this._completedTimer = setTimeout(() => {
           if (this.btn) this.btn.classList.remove('is-completed');
-        }, 2500);
+          if (this.progressArc && !this.btn?.classList.contains('is-active')) {
+            const c = this._ringCircumference || (2 * Math.PI * 17.5);
+            this.progressArc.style.strokeDashoffset = `${c.toFixed(2)}`;
+          }
+          this._completedTimer = null;
+        }, 2200);
       }
       this._wasActive = hasActive;
     }
 
-    if (this.btnProgressBar) {
+    if (this.progressArc) {
+      const c = this._ringCircumference || (2 * Math.PI * 17.5);
       if (hasActive) {
         const totalProgress = activeJobs.reduce((acc, j) => acc + (j.progress || 0), 0);
-        const avgProgress = Math.round(totalProgress / activeJobs.length);
-        this.btnProgressBar.style.width = `${Math.max(8, avgProgress)}%`;
-        this.btnProgressBar.style.display = 'block';
-      } else {
-        this.btnProgressBar.style.width = '0%';
-        this.btnProgressBar.style.display = 'none';
+        const avgProgress = Math.min(100, Math.max(0, Math.round(totalProgress / activeJobs.length)));
+        const visualPct = Math.max(8, avgProgress);
+        const offset = c * (1 - visualPct / 100);
+        this.progressArc.style.strokeDashoffset = `${offset.toFixed(2)}`;
+        if (this.btn) this.btn.setAttribute('aria-label', `ダウンロード管理 (${avgProgress}%)`);
+      } else if (justCompleted) {
+        this.progressArc.style.strokeDashoffset = '0';
+        if (this.btn) this.btn.setAttribute('aria-label', 'ダウンロード完了');
+      } else if (!this.btn?.classList.contains('is-completed')) {
+        this.progressArc.style.strokeDashoffset = `${c.toFixed(2)}`;
+        if (this.btn) this.btn.setAttribute('aria-label', 'ダウンロード管理');
       }
     }
 
@@ -979,7 +1272,6 @@ async function downloadFilesToFolder(fileList, title, folderName) {
     message: `準備中 (${fileList.length}件)`
   };
   downloadManager.addJob(tempJob);
-  downloadManager.openPanel();
 
   try {
     const res = await api.post('/api/files/download-batch', {
@@ -994,7 +1286,6 @@ async function downloadFilesToFolder(fileList, title, folderName) {
 
     if (res.success && res.job) {
       downloadManager.addJob(res.job);
-      downloadManager.openPanel();
     } else {
       downloadManager.render();
       downloadManager.updateState();
@@ -1033,7 +1324,6 @@ async function downloadSingleFile({ id, url, name, courseId }) {
     message: '保存中...'
   };
   downloadManager.addJob(tempJob);
-  downloadManager.openPanel();
 
   try {
     const res = await api.post('/api/files/download-single', {
@@ -1047,7 +1337,6 @@ async function downloadSingleFile({ id, url, name, courseId }) {
 
     if (res.success && res.job) {
       downloadManager.addJob(res.job);
-      downloadManager.openPanel();
     } else {
       downloadManager.render();
       downloadManager.updateState();
@@ -4427,6 +4716,186 @@ async function loadCourseMaterialsGrouped(courseId, forceRefresh = false) {
   }
 }
 
+// モジュール内の保存対象（通常ファイル・外部PDF/動画・課題説明文内の埋め込みPDF/動画・ページ参照）を集約
+function collectModuleSavableItems(m, courseId = state.materialsCourseId) {
+  const fileItems = [];
+  const videoItems = [];
+  const mediaObjectItems = [];
+  const pageItems = [];
+
+  const seenFileKeys = new Set();
+  const seenYtIds = new Set();
+  const seenMediaObjIds = new Set();
+
+  const addFile = (entry) => {
+    if (!entry || (!entry.id && !entry.url)) return;
+    const key = entry.id ? `id:${entry.id}` : `url:${entry.url}`;
+    if (seenFileKeys.has(key)) return;
+    seenFileKeys.add(key);
+    fileItems.push(entry);
+  };
+
+  const addVideo = (entry) => {
+    if (!entry || !entry.url) return;
+    const ytId = entry.ytId || utils.extractYouTubeVideoId(entry.url);
+    if (!ytId || seenYtIds.has(ytId)) return;
+    seenYtIds.add(ytId);
+    videoItems.push({ url: entry.url, title: entry.title || 'YouTube動画', ytId });
+  };
+
+  const addMediaObject = (entry) => {
+    if (!entry || !entry.entryId || seenMediaObjIds.has(entry.entryId)) return;
+    seenMediaObjIds.add(entry.entryId);
+    mediaObjectItems.push(entry);
+  };
+
+  const mergeHtmlMedia = (html, defaultCourseId, fallbackPrefix) => {
+    if (!html) return;
+    const extracted = utils.extractSavableMediaFromHtml(html, { defaultCourseId, fallbackPrefix });
+    extracted.files.forEach(addFile);
+    extracted.videos.forEach(addVideo);
+    extracted.mediaObjects.forEach(addMediaObject);
+  };
+
+  const currentCourseIdStr = String(courseId || '');
+
+  (m.items || []).forEach(it => {
+    const isItemLocked = Boolean(it.isLocked || it.lockedForUser || m.isLocked);
+    if (isItemLocked) return;
+
+    const itemCourseId = it.courseId || courseId;
+    const extUrl = it.externalUrl || it.url || it.htmlUrl;
+    const ytId = utils.extractYouTubeVideoId(extUrl);
+
+    if (it.type === 'File') {
+      addFile({
+        id: it.id,
+        name: utils.normalizeFileName(it.displayName || it.filename || it.title, 'download'),
+        url: it.url,
+        courseId: itemCourseId
+      });
+    } else if (ytId) {
+      addVideo({
+        url: extUrl,
+        title: it.displayName || it.title,
+        ytId
+      });
+    } else if (it.type === 'ExternalUrl' && /\.(pdf|zip|docx?|pptx?|xlsx?|csv|txt|mp4|mov|mkv|webm|m4v|m4a|mp3|png|jpe?g)(?:[?#]|$)/i.test(extUrl || '')) {
+      addFile({
+        id: it.id || null,
+        name: utils.normalizeFileName(it.displayName || it.title, 'download'),
+        url: extUrl,
+        courseId: itemCourseId
+      });
+    } else if (it.type === 'Assignment') {
+      let desc = it.description || '';
+      if (!desc && Array.isArray(state.allAssignments)) {
+        const titleTrim = String(it.title || '').trim();
+        const matched = state.allAssignments.find(a => {
+          const sameCourse = !currentCourseIdStr || !a.courseId || String(a.courseId) === currentCourseIdStr;
+          if (!sameCourse) return false;
+          return (
+            (it.contentId && String(a.id) === String(it.contentId)) ||
+            (it.assignmentId && String(a.id) === String(it.assignmentId)) ||
+            (it.id && String(a.id) === String(it.id)) ||
+            (a.name && a.name.trim() === titleTrim)
+          );
+        });
+        if (matched && matched.description) desc = matched.description;
+      }
+      mergeHtmlMedia(desc, itemCourseId, it.title);
+    } else if (it.type === 'Page') {
+      if (it.body) {
+        mergeHtmlMedia(it.body, itemCourseId, it.title);
+      } else if (it.pageUrl && itemCourseId) {
+        pageItems.push({ courseId: itemCourseId, pageUrl: it.pageUrl, title: it.title });
+      }
+    } else if (it.type === 'Discussion' || it.type === 'DiscussionTopic') {
+      if (it.description || it.body) {
+        mergeHtmlMedia(it.description || it.body, itemCourseId, it.title);
+      }
+    }
+  });
+
+  return { fileItems, videoItems, mediaObjectItems, pageItems };
+}
+
+// 収集した資料（埋め込みメディアオブジェクト・ページ内資料を含む）を解決して一括保存
+async function resolveAndDownloadSavableItems(savable, title, folderName, { resolvePages = false } = {}) {
+  const fileItems = [...(savable.fileItems || [])];
+  const videoItems = [...(savable.videoItems || [])];
+  const mediaObjects = [...(savable.mediaObjectItems || [])];
+
+  const seenFileKeys = new Set(fileItems.map(f => (f.id ? `id:${f.id}` : `url:${f.url}`)));
+  const seenYtIds = new Set(videoItems.map(v => v.ytId || utils.extractYouTubeVideoId(v.url)).filter(Boolean));
+  const seenMediaObjIds = new Set(mediaObjects.map(mo => mo.entryId));
+
+  const addFile = (entry) => {
+    if (!entry || (!entry.id && !entry.url)) return;
+    const key = entry.id ? `id:${entry.id}` : `url:${entry.url}`;
+    if (seenFileKeys.has(key)) return;
+    seenFileKeys.add(key);
+    fileItems.push(entry);
+  };
+
+  const addVideo = (entry) => {
+    if (!entry || !entry.url) return;
+    const ytId = entry.ytId || utils.extractYouTubeVideoId(entry.url);
+    if (!ytId || seenYtIds.has(ytId)) return;
+    seenYtIds.add(ytId);
+    videoItems.push({ url: entry.url, title: entry.title || 'YouTube動画', ytId });
+  };
+
+  if (resolvePages && Array.isArray(savable.pageItems) && savable.pageItems.length > 0) {
+    await Promise.all(savable.pageItems.map(async (p) => {
+      try {
+        const res = await api.get(`/api/courses/${p.courseId}/pages/${encodeURIComponent(p.pageUrl)}`);
+        if (res && res.success && res.page && res.page.body && !res.page.lockedForUser) {
+          const extracted = utils.extractSavableMediaFromHtml(res.page.body, {
+            defaultCourseId: p.courseId,
+            fallbackPrefix: res.page.title || p.title
+          });
+          extracted.files.forEach(addFile);
+          extracted.videos.forEach(addVideo);
+          extracted.mediaObjects.forEach(mo => {
+            if (!seenMediaObjIds.has(mo.entryId)) {
+              seenMediaObjIds.add(mo.entryId);
+              mediaObjects.push(mo);
+            }
+          });
+        }
+      } catch (_) {}
+    }));
+  }
+
+  if (mediaObjects.length > 0) {
+    await Promise.all(mediaObjects.map(async (mo) => {
+      try {
+        const res = await api.get(`/api/media/resolve?entryId=${encodeURIComponent(mo.entryId)}&courseId=${encodeURIComponent(mo.courseId || '')}`);
+        if (res && res.success && (res.streamUrl || res.url)) {
+          let name = utils.normalizeFileName(mo.title || res.title || `講義メディア (${mo.entryId})`, `講義メディア (${mo.entryId})`);
+          if (!utils.extractCleanExtension(name)) name += '.mp4';
+          addFile({
+            id: null,
+            name,
+            url: res.streamUrl || res.url,
+            courseId: mo.courseId
+          });
+        }
+      } catch (_) {}
+    }));
+  }
+
+  const promises = [];
+  if (fileItems.length > 0) {
+    promises.push(downloadFilesToFolder(fileItems, title, folderName));
+  }
+  videoItems.forEach(v => {
+    promises.push(downloadYouTubeVideo(v.url, v.title));
+  });
+  await Promise.all(promises);
+}
+
 function renderGroupedMaterials(modules) {
   const container = document.getElementById('grouped-modules-container');
   container.innerHTML = '';
@@ -4468,35 +4937,8 @@ function renderGroupedMaterials(modules) {
     group._cards = [];
     container._groups.push(group);
 
-    const fileItems = [];
-    const videoItems = [];
-
-    m.items.forEach(it => {
-      const extUrl = it.externalUrl || it.url || it.htmlUrl;
-      const ytId = utils.extractYouTubeVideoId(extUrl);
-      if (it.type === 'File' && !(it.isLocked || it.lockedForUser || m.isLocked)) {
-        fileItems.push({
-          id: it.id,
-          name: utils.normalizeFileName(it.displayName || it.filename || it.title, 'download'),
-          url: it.url,
-          courseId: it.courseId || state.materialsCourseId
-        });
-      } else if (ytId) {
-        videoItems.push({
-          url: extUrl,
-          title: it.displayName || it.title
-        });
-      } else if (it.type === 'ExternalUrl' && /\.(pdf|zip|docx?|pptx?|xlsx?|csv|txt|mp4|mov|mkv|webm|png|jpe?g)$/i.test(extUrl || '')) {
-        fileItems.push({
-          id: it.id || null,
-          name: utils.normalizeFileName(it.displayName || it.title, 'download'),
-          url: extUrl,
-          courseId: it.courseId || state.materialsCourseId
-        });
-      }
-    });
-
-    const totalSavable = fileItems.length + videoItems.length;
+    const savable = collectModuleSavableItems(m, state.materialsCourseId);
+    const totalSavable = savable.fileItems.length + savable.videoItems.length + savable.mediaObjectItems.length;
 
     group.innerHTML = `
       <div class="module-group-header">
@@ -4534,16 +4976,7 @@ function renderGroupedMaterials(modules) {
           準備中...
         `;
         try {
-          const promises = [];
-          // 通常ファイルは一括ダウンロード
-          if (fileItems.length > 0) {
-            promises.push(downloadFilesToFolder(fileItems, `${m.name} 資料`, m.name));
-          }
-          // YouTube動画・映像は個別にジョブとしてキュー
-          videoItems.forEach(v => {
-            promises.push(downloadYouTubeVideo(v.url, v.title));
-          });
-          await Promise.all(promises);
+          await resolveAndDownloadSavableItems(savable, `${m.name} 資料`, m.name, { resolvePages: true });
         } finally {
           zipBtn.disabled = false;
           zipBtn.innerHTML = origContent;
@@ -5232,34 +5665,38 @@ document.getElementById('btn-download-all-zip').addEventListener('click', async 
   const btn = e.currentTarget;
   const allFiles = [];
   const allVideos = [];
+  const allMediaObjects = [];
+  const allPages = [];
+  const seenFileKeys = new Set();
+  const seenYtIds = new Set();
+  const seenMediaObjIds = new Set();
+
   state.groupedMaterials.forEach(m => {
-    m.items.forEach(it => {
-      const extUrl = it.externalUrl || it.url || it.htmlUrl;
-      const ytId = utils.extractYouTubeVideoId(extUrl);
-      if (it.type === 'File' && it.id && !(it.isLocked || it.lockedForUser || m.isLocked)) {
-        allFiles.push({
-          id: it.id,
-          name: utils.normalizeFileName(it.displayName || it.filename || it.title, 'download'),
-          url: it.url,
-          courseId: it.courseId || state.materialsCourseId
-        });
-      } else if (ytId) {
-        allVideos.push({
-          url: extUrl,
-          title: it.displayName || it.title
-        });
-      } else if (it.type === 'ExternalUrl' && /\.(pdf|zip|docx?|pptx?|xlsx?|csv|txt|mp4|mov|mkv|webm|png|jpe?g)$/i.test(extUrl || '')) {
-        allFiles.push({
-          id: it.id || null,
-          name: utils.normalizeFileName(it.displayName || it.title, 'download'),
-          url: extUrl,
-          courseId: it.courseId || state.materialsCourseId
-        });
+    const savable = collectModuleSavableItems(m, state.materialsCourseId);
+    savable.fileItems.forEach(f => {
+      const key = f.id ? `id:${f.id}` : `url:${f.url}`;
+      if (!seenFileKeys.has(key)) {
+        seenFileKeys.add(key);
+        allFiles.push(f);
       }
     });
+    savable.videoItems.forEach(v => {
+      const ytId = v.ytId || utils.extractYouTubeVideoId(v.url);
+      if (ytId && !seenYtIds.has(ytId)) {
+        seenYtIds.add(ytId);
+        allVideos.push(v);
+      }
+    });
+    savable.mediaObjectItems.forEach(mo => {
+      if (!seenMediaObjIds.has(mo.entryId)) {
+        seenMediaObjIds.add(mo.entryId);
+        allMediaObjects.push(mo);
+      }
+    });
+    allPages.push(...savable.pageItems);
   });
 
-  if (allFiles.length === 0 && allVideos.length === 0) return;
+  if (allFiles.length === 0 && allVideos.length === 0 && allMediaObjects.length === 0 && allPages.length === 0) return;
 
   const courseName = getSelectedCourseName() || '講義資料';
 
@@ -5270,14 +5707,12 @@ document.getElementById('btn-download-all-zip').addEventListener('click', async 
     準備中...
   `;
   try {
-    const promises = [];
-    if (allFiles.length > 0) {
-      promises.push(downloadFilesToFolder(allFiles, `${courseName} 全講義資料`, courseName));
-    }
-    allVideos.forEach(v => {
-      promises.push(downloadYouTubeVideo(v.url, v.title));
-    });
-    await Promise.all(promises);
+    await resolveAndDownloadSavableItems(
+      { fileItems: allFiles, videoItems: allVideos, mediaObjectItems: allMediaObjects, pageItems: allPages },
+      `${courseName} 全講義資料`,
+      courseName,
+      { resolvePages: true }
+    );
   } finally {
     btn.disabled = false;
     btn.innerHTML = origHtml;
@@ -6309,7 +6744,6 @@ async function downloadYouTubeVideo(url, title) {
     const res = await api.post('/api/youtube/download', { url, title });
     if (res.success && res.job) {
       downloadManager.addJob(res.job);
-      downloadManager.openPanel();
     } else if (!res.success) {
       console.error('YouTube download start failed:', res.error);
     }

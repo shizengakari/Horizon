@@ -213,10 +213,14 @@ body.battery-saver .sync-spin {
   animation-iteration-count: infinite !important;
 }
 
-/* 再読み込み完了時のチェックマークへのスムーズな切り替えトランジション */
+/* 再読み込み完了時のチェックマーク・ダウンロード進捗リングのスムーズな切り替えトランジション */
 body.battery-saver .refresh-btn .refresh-icon,
 body.battery-saver .refresh-btn .refresh-check-icon {
   transition: opacity 0.18s ease !important;
+}
+
+body.battery-saver .dl-progress-arc {
+  transition: stroke-dashoffset 0.28s ease, stroke 0.2s ease !important;
 }
 
 /* モーダルやトーストの最低限のフェードイン */
@@ -4670,90 +4674,117 @@ input:checked + .slider:before {
 .download-manager-btn {
   position: relative;
   overflow: visible; /* バッジがはみ出しても見切れないようにする */
-  transition: all var(--transition-normal);
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, transform 0.2s ease;
+}
+
+.download-manager-btn .dl-icon {
+  position: relative;
+  z-index: 2;
+  transition: transform 0.2s ease, color 0.2s ease;
+}
+
+/* 円形プログレスリング（ダウンロードボタン外周に自然に沿うモダンなリング） */
+.dl-progress-ring {
+  position: absolute;
+  inset: -1px;
+  width: 38px;
+  height: 38px;
+  transform: rotate(-90deg);
+  pointer-events: none;
+  z-index: 1;
+  opacity: 0;
+  transition: opacity 0.24s ease;
+}
+
+.dl-progress-track,
+.dl-progress-arc {
+  fill: none;
+  stroke-width: 2.4;
+}
+
+.dl-progress-track {
+  stroke: var(--accent-primary);
+  opacity: 0.2;
+  transition: stroke 0.24s ease, opacity 0.24s ease;
+}
+
+.dl-progress-arc {
+  stroke: var(--accent-primary);
+  stroke-linecap: round;
+  stroke-dasharray: 109.96;
+  stroke-dashoffset: 109.96;
+  transition: stroke-dashoffset 0.32s cubic-bezier(0.4, 0, 0.2, 1), stroke 0.24s ease;
 }
 
 .download-manager-btn.is-active {
-  color: #38bdf8;
-  border-color: rgba(56, 189, 248, 0.6);
-  background: rgba(56, 189, 248, 0.14);
-  box-shadow: 0 0 16px rgba(56, 189, 248, 0.35);
-  animation: dlBtnPulse 2s ease-in-out infinite;
+  color: var(--accent-primary);
+  border-color: transparent;
+  background: var(--accent-subtle);
+  box-shadow: none;
 }
 
-.download-manager-btn.is-active .dl-icon {
-  animation: dlIconBounce 1.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+.download-manager-btn.is-active:hover {
+  border-color: transparent;
+  background: var(--accent-subtle);
+}
+
+.download-manager-btn.is-active .dl-progress-ring {
+  opacity: 1;
 }
 
 .download-manager-btn.is-completed {
-  color: #10b981;
-  border-color: rgba(16, 185, 129, 0.7);
-  background: rgba(16, 185, 129, 0.15);
-  box-shadow: 0 0 18px rgba(16, 185, 129, 0.4);
-  animation: dlBtnSuccess 0.8s ease-out;
+  color: var(--status-submitted);
+  border-color: transparent;
+  background: var(--status-submitted-bg);
+  box-shadow: none;
+  animation: dlBtnSuccess 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.download-manager-btn.is-completed .dl-progress-ring {
+  opacity: 1;
+}
+
+.download-manager-btn.is-completed .dl-progress-track {
+  stroke: var(--status-submitted);
+  opacity: 0.22;
+}
+
+.download-manager-btn.is-completed .dl-progress-arc {
+  stroke: var(--status-submitted);
+  stroke-dashoffset: 0 !important;
 }
 
 @keyframes dlBtnSuccess {
   0% { transform: scale(1); }
-  50% { transform: scale(1.1); }
+  45% { transform: scale(1.07); }
   100% { transform: scale(1); }
-}
-
-@keyframes dlBtnPulse {
-  0%, 100% {
-    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.4), 0 0 12px rgba(56, 189, 248, 0.2);
-  }
-  50% {
-    box-shadow: 0 0 0 6px rgba(56, 189, 248, 0), 0 0 20px rgba(56, 189, 248, 0.45);
-  }
-}
-
-@keyframes dlIconBounce {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(3.5px); }
 }
 
 .download-count-badge {
   position: absolute;
-  top: -5px;
-  right: -5px;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
+  top: -4px;
+  right: -4px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
   border-radius: 999px;
-  background: linear-gradient(135deg, #f43f5e, #e11d48);
-  color: #ffffff;
+  background: var(--accent-primary);
+  color: var(--text-inverse);
   font-size: 10px;
-  line-height: 18px;
+  line-height: 13px;
   font-weight: 700;
-  text-align: center;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35), 0 0 8px rgba(244, 63, 94, 0.5);
-  border: 1.5px solid var(--bg-surface);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  border: 2px solid var(--bg-surface);
   pointer-events: none;
-  z-index: 2;
+  z-index: 3;
   box-sizing: border-box;
 }
 
-.download-count-badge.pulse {
-  animation: pulseBadge 1.8s infinite;
-}
-
-@keyframes pulseBadge {
-  0%, 100% { transform: scale(1); }
-  50% { transform: scale(1.15); }
-}
-
-/* ボタン下部の進捗バー */
-.dl-btn-progressbar {
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  height: 3px;
-  width: 0%;
-  background: linear-gradient(90deg, #6366f1, #38bdf8);
-  border-radius: 999px;
-  transition: width 0.3s ease;
-  pointer-events: none;
+.download-count-badge[hidden] {
+  display: none;
 }
 
 /* ダウンロード管理パネル */

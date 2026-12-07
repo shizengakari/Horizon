@@ -21,7 +21,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+JP:wght@400;500;700&family=Plus+Jakarta+Sans:wght@500;600;700&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="css/style.css?v=1.4.20">
+  <link rel="stylesheet" href="css/style.css?v=1.4.21">
 </head>
 <body>
   <canvas id="confetti-canvas" width="0" height="0"></canvas>
@@ -73,9 +73,12 @@
 
           <div class="download-menu-wrap">
             <button class="icon-btn download-manager-btn" id="btn-download-manager" aria-expanded="false">
+              <svg class="dl-progress-ring" id="dl-progress-ring" viewBox="0 0 38 38" aria-hidden="true">
+                <circle class="dl-progress-track" cx="19" cy="19" r="17.5"></circle>
+                <circle class="dl-progress-arc" id="dl-progress-arc" cx="19" cy="19" r="17.5"></circle>
+              </svg>
               <svg class="dl-icon" width="17" height="17" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v12m0 0l4-4m-4 4l-4-4m-5 6v2a2 2 0 002 2h14a2 2 0 002-2v-2"/></svg>
               <span class="download-count-badge" id="download-count-badge" hidden>0</span>
-              <div class="dl-btn-progressbar" id="dl-btn-progressbar"></div>
             </button>
             <section class="download-panel" id="download-panel" hidden aria-label="ダウンロード管理">
               <div class="download-panel-header">
@@ -865,14 +868,14 @@
   <div class="toast-container" id="toast-container"></div>
 
   <!-- アプリケーションロジック -->
-  <script src="js/app.js?v=1.4.20"></script>
+  <script src="js/app.js?v=1.4.21"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
         if ('caches' in window && (location.hostname === '127.0.0.1' || location.hostname === 'localhost')) {
           caches.keys().then((keys) => keys.forEach((k) => caches.delete(k))).catch(() => {});
         }
-        navigator.serviceWorker.register('/sw.js?v=1.4.20').then((reg) => {
+        navigator.serviceWorker.register('/sw.js?v=1.4.21').then((reg) => {
           reg.update().catch(() => {});
         }).catch((err) => {
           console.debug('ServiceWorker registration skipped/failed:', err);

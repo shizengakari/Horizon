@@ -5,8 +5,8 @@
 
 #[cfg(target_os = "windows")]
 mod imp {
+    use std::cell::RefCell;
     use std::path::Path;
-    use std::sync::{LazyLock, Mutex};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_3, ICoreWebView2_19,
@@ -21,11 +21,12 @@ mod imp {
     use windows::Win32::System::Threading::GetCurrentProcess;
     use windows::Win32::UI::Shell::IDataTransferManagerInterop;
     use windows_collections::IIterable;
-    use windows_core::{HSTRING, Interface};
-    use windows_future::{AsyncOperationCompletedHandler, AsyncStatus};
+    use windows_core::{AgileReference, HSTRING, Interface};
 
-    static LAST_SHARE_TOKEN: LazyLock<Mutex<Option<(isize, i64)>>> =
-        LazyLock::new(|| Mutex::new(None));
+    // DataTransferManager を STA UI スレッド上で生存させ続け、非同期の DataRequested 発火前に解放されるのを防ぐ
+    thread_local! {
+        static ACTIVE_DTM: RefCell<Option<(isize, DataTransferManager, i64)>> = const { RefCell::new(None) };
+    }
 
     /// WinRT StorageFile が確実に受け付ける標準 Windows パスへ正規化する（\\?\ プレフィックスを除去）
     pub fn normalize_winrt_path(path: &Path) -> String {
@@ -36,24 +37,37 @@ mod imp {
             .replace('/', "\\")
     }
 
-    /// Windows 標準の共有シート (IDataTransferManagerInterop::ShowShareUIForWindow) を表示してファイルを共有する
-    /// ※ 必ずウィンドウを所有するメイン UI スレッド (STA) から呼び出すこと
-    pub fn show_share_ui_for_file(
-        hwnd_raw: isize,
+    /// バックグラウンドスレッド (MTA) 上でローカルファイルから WinRT AgileReference<IStorageItem> を事前取得する
+    /// （UI スレッドでの非同期待機やデッドロックを完全に排除し、COM マーシャリング安全に受け渡す）
+    pub fn prepare_storage_item(
         file_path: &Path,
-        title: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(AgileReference<IStorageItem>, String), String> {
         if !file_path.exists() {
             return Err("共有対象のファイルが見つかりません".to_string());
         }
-
         let clean_path = normalize_winrt_path(file_path);
+        let async_op = StorageFile::GetFileFromPathAsync(&HSTRING::from(&clean_path))
+            .map_err(|e| format!("共有ファイルのオープン開始に失敗しました: {e}"))?;
+        let storage_file = async_op
+            .join()
+            .map_err(|e| format!("共有ファイルの読み込みに失敗しました: {e}"))?;
+        let item: IStorageItem = storage_file
+            .cast()
+            .map_err(|e| format!("共有アイテムの変換に失敗しました: {e}"))?;
+        let agile = AgileReference::new(&item)
+            .map_err(|e| format!("共有アイテムのアジャイル参照生成に失敗しました: {e}"))?;
+        Ok((agile, clean_path))
+    }
+
+    /// Windows 標準の共有シート (IDataTransferManagerInterop::ShowShareUIForWindow) を表示してファイルを共有する
+    /// ※ 必ずウィンドウを所有するメイン UI スレッド (STA) から呼び出すこと
+    pub fn show_share_ui_for_item(
+        hwnd_raw: isize,
+        storage_item: AgileReference<IStorageItem>,
+        title: &str,
+    ) -> Result<(), String> {
         let share_title = if title.trim().is_empty() {
-            file_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("Horizon 共有ファイル")
-                .to_string()
+            "Horizon 共有ファイル".to_string()
         } else {
             title.trim().to_string()
         };
@@ -67,16 +81,16 @@ mod imp {
             .map_err(|e| format!("ウィンドウ共有マネージャの取得に失敗しました: {e}"))?;
 
         // 前回登録したハンドラを解除してイベントハンドラの蓄積を防止
-        if let Ok(mut guard) = LAST_SHARE_TOKEN.lock() {
-            if let Some((prev_hwnd, prev_token)) = guard.take() {
+        ACTIVE_DTM.with(|slot| {
+            if let Some((prev_hwnd, prev_dtm, prev_token)) = slot.borrow_mut().take() {
                 if prev_hwnd == hwnd_raw {
-                    let _ = dtm.RemoveDataRequested(prev_token);
+                    let _ = prev_dtm.RemoveDataRequested(prev_token);
                 }
             }
-        }
+        });
 
-        let path_for_cb = clean_path.clone();
         let title_for_cb = share_title.clone();
+        let item_for_cb = storage_item;
         let handler = TypedEventHandler::<DataTransferManager, DataRequestedEventArgs>::new(
             move |_sender, args| {
                 if let Some(args) = args.as_ref() {
@@ -85,37 +99,9 @@ mod imp {
                     let props = data.Properties()?;
                     props.SetTitle(&HSTRING::from(&title_for_cb))?;
                     props.SetDescription(&HSTRING::from("Horizon からファイルを共有"))?;
-
-                    let deferral = request.GetDeferral()?;
-                    let async_op = StorageFile::GetFileFromPathAsync(&HSTRING::from(&path_for_cb))?;
-                    let data_clone = data.clone();
-                    let request_clone = request.clone();
-
-                    async_op.SetCompleted(&AsyncOperationCompletedHandler::<StorageFile>::new(
-                        move |op, status| {
-                            let mut ok = false;
-                            if status == AsyncStatus::Completed {
-                                if let Some(op_ref) = op.as_ref() {
-                                    if let Ok(file) = op_ref.GetResults() {
-                                        if let Ok(item) = file.cast::<IStorageItem>() {
-                                            let items: IIterable<IStorageItem> =
-                                                vec![Some(item)].into();
-                                            if data_clone.SetStorageItemsReadOnly(&items).is_ok() {
-                                                ok = true;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if !ok {
-                                let _ = request_clone.FailWithDisplayText(&HSTRING::from(
-                                    "共有するファイルの読み込みに失敗しました。",
-                                ));
-                            }
-                            let _ = deferral.Complete();
-                            Ok(())
-                        },
-                    ))?;
+                    let resolved = item_for_cb.resolve()?;
+                    let items: IIterable<IStorageItem> = vec![Some(resolved)].into();
+                    data.SetStorageItemsReadOnly(&items)?;
                 }
                 Ok(())
             },
@@ -125,9 +111,10 @@ mod imp {
             .DataRequested(&handler)
             .map_err(|e| format!("共有ハンドラの登録に失敗しました: {e}"))?;
 
-        if let Ok(mut guard) = LAST_SHARE_TOKEN.lock() {
-            *guard = Some((hwnd_raw, token));
-        }
+        // DataTransferManager とハンドラトークンを生存保持してから ShowShareUIForWindow を呼ぶ
+        ACTIVE_DTM.with(|slot| {
+            *slot.borrow_mut() = Some((hwnd_raw, dtm, token));
+        });
 
         unsafe { interop.ShowShareUIForWindow(hwnd) }
             .map_err(|e| format!("Windows 共有UIの表示に失敗しました: {e}"))?;
@@ -199,20 +186,30 @@ mod imp {
         path.to_string_lossy().into_owned()
     }
 
-    pub fn show_share_ui_for_file(
-        _hwnd_raw: isize,
-        _file_path: &Path,
-        _title: &str,
-    ) -> Result<(), String> {
-        Err("Windows 環境でのみ標準共有 UI を利用できます".to_string())
-    }
-
     pub fn trim_process_working_set() {}
 }
 
 pub use imp::normalize_winrt_path;
-pub use imp::show_share_ui_for_file;
 pub use imp::trim_process_working_set;
 
 #[cfg(target_os = "windows")]
-pub use imp::{resume_webview, set_webview_memory_target, try_suspend_webview};
+pub use imp::{
+    prepare_storage_item, resume_webview, set_webview_memory_target, show_share_ui_for_item,
+    try_suspend_webview,
+};
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_prepare_storage_item_resolves_real_windows_file() {
+        let tmp = std::env::temp_dir().join("horizon_winrt_share_test.txt");
+        std::fs::write(&tmp, b"hello horizon share").expect("write temp file");
+        let res = prepare_storage_item(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(res.is_ok(), "WinRT StorageFile resolution failed: {:?}", res.err());
+        let (_item, clean_path) = res.unwrap();
+        assert!(!clean_path.starts_with(r"\\?\"), "Path must strip verbatim prefix");
+    }
+}

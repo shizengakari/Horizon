@@ -30,6 +30,13 @@ struct PendingUpdateInfo {
 static PENDING_UPDATE: LazyLock<Mutex<Option<PendingUpdateInfo>>> =
     LazyLock::new(|| Mutex::new(None));
 
+static MAIN_APP_HANDLE: LazyLock<Mutex<Option<tauri::AppHandle>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn get_main_app_handle() -> Option<tauri::AppHandle> {
+    MAIN_APP_HANDLE.lock().ok().and_then(|g| g.clone())
+}
+
 fn dispatch_update_status(app: Option<&tauri::AppHandle>, payload: Value) {
     if let Some(app_handle) = app {
         if let Some(win) = app_handle.get_webview_window("main") {
@@ -176,6 +183,120 @@ fn get_power_state() -> Value {
     })
 }
 
+pub async fn share_file_impl(
+    app: Option<tauri::AppHandle>,
+    app_state: &server::AppState,
+    file_id: Option<&str>,
+    url: Option<&str>,
+    name: Option<&str>,
+    course_id: Option<&str>,
+) -> Value {
+    let staged = match server::stage_file_for_share(
+        app_state,
+        file_id,
+        url,
+        name,
+        course_id,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            return json!({
+                "success": false,
+                "error": err
+            });
+        }
+    };
+
+    let (staged_path, clean_name) = staged;
+    let Some(app_handle) = app.or_else(get_main_app_handle) else {
+        return json!({
+            "success": false,
+            "error": "アプリケーションハンドルが初期化されていません"
+        });
+    };
+    let Some(win) = app_handle.get_webview_window("main") else {
+        return json!({
+            "success": false,
+            "error": "メインウィンドウが見つかりません"
+        });
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        // バックグラウンド MTA スレッドで事前に WinRT StorageFile を解決し、UI スレッドのブロック・デッドロックを防止
+        let path_for_prep = staged_path.clone();
+        let prep_res =
+            tokio::task::spawn_blocking(move || win_native::prepare_storage_item(&path_for_prep))
+                .await;
+
+        let storage_item = match prep_res {
+            Ok(Ok((item, _))) => item,
+            Ok(Err(err)) => {
+                return json!({
+                    "success": false,
+                    "error": err
+                });
+            }
+            Err(err) => {
+                return json!({
+                    "success": false,
+                    "error": format!("共有ファイル準備スレッドエラー: {err}")
+                });
+            }
+        };
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let win_clone = win.clone();
+        let title_for_ui = clean_name.clone();
+
+        if let Err(err) = win.run_on_main_thread(move || {
+            let res = match win_clone.hwnd() {
+                Ok(hwnd) => win_native::show_share_ui_for_item(
+                    hwnd.0 as isize,
+                    storage_item,
+                    &title_for_ui,
+                ),
+                Err(e) => Err(format!("ウィンドウハンドルの取得に失敗しました: {e}")),
+            };
+            let _ = tx.send(res);
+        }) {
+            return json!({
+                "success": false,
+                "error": format!("共有UIの起動に失敗しました: {err}")
+            });
+        }
+
+        match rx.await {
+            Ok(Ok(())) => json!({
+                "success": true,
+                "fileName": clean_name,
+                "path": staged_path.to_string_lossy()
+            }),
+            Ok(Err(err)) => json!({
+                "success": false,
+                "error": err
+            }),
+            Err(_) => json!({
+                "success": false,
+                "error": "共有UIの応答待機に失敗しました"
+            }),
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+        json!({
+            "success": false,
+            "error": "Windows 標準共有は Windows 環境でのみ利用できます",
+            "fileName": clean_name,
+            "path": staged_path.to_string_lossy()
+        })
+    }
+}
+
 #[tauri::command]
 async fn share_file(
     app: tauri::AppHandle,
@@ -185,99 +306,31 @@ async fn share_file(
     course_id: Option<String>,
 ) -> Result<Value, String> {
     let app_state = app.state::<server::AppState>().inner().clone();
-    let staged = match server::stage_file_for_share(
+    Ok(share_file_impl(
+        Some(app),
         &app_state,
         file_id.as_deref(),
         url.as_deref(),
         name.as_deref(),
         course_id.as_deref(),
     )
-    .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            return Ok(json!({
-                "success": false,
-                "error": err
-            }));
-        }
-    };
-
-    let (staged_path, clean_name) = staged;
-    let Some(win) = app.get_webview_window("main") else {
-        return Ok(json!({
-            "success": false,
-            "error": "メインウィンドウが見つかりません"
-        }));
-    };
-
-    #[cfg(target_os = "windows")]
-    {
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
-        let win_clone = win.clone();
-        let path_for_ui = staged_path.clone();
-        let title_for_ui = clean_name.clone();
-
-        if let Err(err) = win.run_on_main_thread(move || {
-            let res = match win_clone.hwnd() {
-                Ok(hwnd) => win_native::show_share_ui_for_file(
-                    hwnd.0 as isize,
-                    &path_for_ui,
-                    &title_for_ui,
-                ),
-                Err(e) => Err(format!("ウィンドウハンドルの取得に失敗しました: {e}")),
-            };
-            let _ = tx.send(res);
-        }) {
-            return Ok(json!({
-                "success": false,
-                "error": format!("共有UIの起動に失敗しました: {err}")
-            }));
-        }
-
-        match rx.await {
-            Ok(Ok(())) => Ok(json!({
-                "success": true,
-                "fileName": clean_name,
-                "path": staged_path.to_string_lossy()
-            })),
-            Ok(Err(err)) => Ok(json!({
-                "success": false,
-                "error": err
-            })),
-            Err(_) => Ok(json!({
-                "success": false,
-                "error": "共有UIの応答待機に失敗しました"
-            })),
-        }
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = win;
-        Ok(json!({
-            "success": false,
-            "error": "Windows 標準共有は Windows 環境でのみ利用できます",
-            "fileName": clean_name,
-            "path": staged_path.to_string_lossy()
-        }))
-    }
+    .await)
 }
 
-#[tauri::command]
-fn trim_memory(app: tauri::AppHandle) -> Value {
+pub fn trim_memory_impl(app: Option<tauri::AppHandle>) -> Value {
     #[cfg(target_os = "windows")]
     {
-        if let Some(win) = app.get_webview_window("main") {
-            let is_focused = win.is_focused().unwrap_or(true);
-            let _ = win.with_webview(move |webview| {
-                let controller = webview.controller();
-                // LOW へ切り替えて WebView2 に未使用メモリ解放を促し、フォーカス中なら通常へ戻す
-                win_native::set_webview_memory_target(&controller, true);
-                if is_focused {
-                    win_native::set_webview_memory_target(&controller, false);
-                }
-            });
+        if let Some(app_handle) = app.or_else(get_main_app_handle) {
+            if let Some(win) = app_handle.get_webview_window("main") {
+                let is_focused = win.is_focused().unwrap_or(true);
+                let _ = win.with_webview(move |webview| {
+                    let controller = webview.controller();
+                    win_native::set_webview_memory_target(&controller, true);
+                    if is_focused {
+                        win_native::set_webview_memory_target(&controller, false);
+                    }
+                });
+            }
         }
         win_native::trim_process_working_set();
     }
@@ -286,6 +339,11 @@ fn trim_memory(app: tauri::AppHandle) -> Value {
         let _ = app;
     }
     json!({ "success": true })
+}
+
+#[tauri::command]
+fn trim_memory(app: tauri::AppHandle) -> Value {
+    trim_memory_impl(Some(app))
 }
 
 pub async fn check_for_updates_impl(app: Option<&tauri::AppHandle>) -> Value {
@@ -796,6 +854,10 @@ pub fn run() {
       quit_and_install,
     ])
     .setup(move |app| {
+      if let Ok(mut guard) = MAIN_APP_HANDLE.lock() {
+        *guard = Some(app.handle().clone());
+      }
+
       if cfg!(debug_assertions) {
         app.handle().plugin(
           tauri_plugin_log::Builder::default()

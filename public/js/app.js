@@ -92,15 +92,30 @@ if (typeof window !== 'undefined' && !window.desktopAPI) {
       }
     },
     shareFile: async ({ fileId = null, url = null, name = null, courseId = null } = {}) => {
-      return await invokeTauri('share_file', {
+      const payload = {
         fileId: fileId != null ? String(fileId) : null,
         url: url != null ? String(url) : null,
         name: name != null ? String(name) : null,
         courseId: courseId != null ? String(courseId) : null
-      });
+      };
+      try {
+        return await invokeTauri('share_file', payload);
+      } catch (_) {
+        const r = await fetch('/api/desktop/share-file', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (!r.ok) {
+          throw new Error(`HTTP ${r.status}`);
+        }
+        return r.json();
+      }
     },
     trimMemory: () => {
-      invokeTauri('trim_memory').catch(() => {});
+      invokeTauri('trim_memory').catch(() => {
+        fetch('/api/desktop/trim-memory', { method: 'POST' }).catch(() => {});
+      });
     },
     checkForUpdates: async () => {
       try {
@@ -6830,12 +6845,20 @@ if (pdfShareBtn) {
 
     try {
       await shareCurrentPreviewFile(currentPdfFile);
-    } catch (err) {
-      if (err && err.name === 'AbortError') return;
-      showToast(`共有できませんでした: ${err?.message || '不明なエラー'}`, 'error');
-    } finally {
       pdfShareBtn.disabled = false;
       pdfShareBtn.innerHTML = origHtml;
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        pdfShareBtn.disabled = false;
+        pdfShareBtn.innerHTML = origHtml;
+        return;
+      }
+      console.error('Share failed:', err);
+      pdfShareBtn.innerHTML = `<span>共有失敗</span>`;
+      setTimeout(() => {
+        pdfShareBtn.disabled = false;
+        pdfShareBtn.innerHTML = origHtml;
+      }, 1800);
     }
   });
 }

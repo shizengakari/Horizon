@@ -22,7 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use tower_http::cors::CorsLayer;
 
-pub const APP_VERSION: &str = "1.4.22";
+pub const APP_VERSION: &str = "1.4.23";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DownloadJob {
@@ -2767,6 +2767,51 @@ async fn api_desktop_quit_and_install() -> Json<Value> {
     Json(json!({ "success": applied }))
 }
 
+async fn api_desktop_share_file(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    let file_id = payload
+        .get("fileId")
+        .or_else(|| payload.get("id"))
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        });
+    let url = payload
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let name = payload
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let course_id = payload
+        .get("courseId")
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        });
+
+    Json(
+        crate::share_file_impl(
+            None,
+            &state,
+            file_id.as_deref(),
+            url.as_deref(),
+            name.as_deref(),
+            course_id.as_deref(),
+        )
+        .await,
+    )
+}
+
+async fn api_desktop_trim_memory() -> Json<Value> {
+    Json(crate::trim_memory_impl(None))
+}
+
 const EMBED_INDEX_HTML: &str = include_str!("../../public/index.html");
 const EMBED_STYLE_CSS: &str = include_str!("../../public/css/style.css");
 const EMBED_APP_JS: &str = include_str!("../../public/js/app.js");
@@ -3043,6 +3088,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/desktop/quit-and-install",
             post(api_desktop_quit_and_install),
         )
+        .route("/api/desktop/share-file", post(api_desktop_share_file))
+        .route("/api/desktop/trim-memory", post(api_desktop_trim_memory))
         .fallback(serve_embedded_or_disk)
         .layer(DefaultBodyLimit::max(250 * 1024 * 1024))
         .layer(CorsLayer::permissive())

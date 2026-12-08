@@ -3933,6 +3933,41 @@ a:hover {
   color: var(--accent-primary);
 }
 
+.pdf-tool-btn:focus,
+.pdf-zoom-label:focus,
+.pdf-seg-btn:focus,
+#pdf-modal .action-chip-btn:focus,
+#pdf-modal .icon-btn:focus {
+  outline: none;
+}
+
+.pdf-tool-btn:focus-visible,
+.pdf-zoom-label:focus-visible,
+.pdf-seg-btn:focus-visible,
+#pdf-modal .action-chip-btn:focus-visible,
+#pdf-modal .icon-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent-primary-glow);
+  border-color: var(--accent-primary);
+}
+
+.pdf-slider-knob {
+  fill: var(--bg-card);
+  transition: fill 0.12s ease;
+}
+
+.pdf-tool-btn:hover .pdf-slider-knob {
+  fill: var(--bg-card-hover);
+}
+
+.pdf-tool-btn.active .pdf-slider-knob {
+  fill: var(--bg-surface);
+}
+
+[data-theme="light"] .pdf-slider-knob {
+  fill: var(--bg-input);
+}
+
 .pdf-tool-btn:disabled {
   opacity: 0.32;
   cursor: not-allowed;

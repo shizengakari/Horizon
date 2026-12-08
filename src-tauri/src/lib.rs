@@ -10,13 +10,14 @@ use std::fs;
 use std::io::Read;
 use std::net::TcpListener as StdTcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::io::AsyncWriteExt;
 
 static DOWNLOADS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static VISIBILITY_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Default)]
 struct PendingUpdateInfo {
@@ -344,6 +345,48 @@ pub fn trim_memory_impl(app: Option<tauri::AppHandle>) -> Value {
 #[tauri::command]
 fn trim_memory(app: tauri::AppHandle) -> Value {
     trim_memory_impl(Some(app))
+}
+
+/// 画面の完全非表示（最小化・他ウィンドウによる完全遮蔽）に応じて WebView2 を遅延自動サスペンド / 即時復帰する
+pub fn set_visibility_state_impl(hidden: bool) -> Value {
+    let gen_id = VISIBILITY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+
+    #[cfg(target_os = "windows")]
+    {
+        if !hidden {
+            if let Some(app_handle) = get_main_app_handle() {
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.with_webview(|webview| {
+                        let controller = webview.controller();
+                        win_native::resume_webview(&controller);
+                    });
+                }
+            }
+        } else if !DOWNLOADS_ACTIVE.load(Ordering::Relaxed) {
+            // 素早い Alt-Tab 往復でのサスペンド乱発を防ぐため 5 秒の猶予後に完全サスペンド
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if VISIBILITY_GEN.load(Ordering::SeqCst) != gen_id
+                    || DOWNLOADS_ACTIVE.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                if let Some(app_handle) = get_main_app_handle() {
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        let _ = win.with_webview(|webview| {
+                            let controller = webview.controller();
+                            win_native::try_suspend_webview(&controller);
+                        });
+                    }
+                }
+                win_native::trim_process_working_set();
+            });
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (hidden, gen_id);
+
+    json!({ "success": true })
 }
 
 pub async fn check_for_updates_impl(app: Option<&tauri::AppHandle>) -> Value {
@@ -819,6 +862,8 @@ fn bind_available_listener() -> StdTcpListener {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 起動直後に Windows 11 EcoQoS（効率モード + タイマー解像度スロットリング）を有効化
+    win_native::enable_process_eco_qos();
     cleanup_old_executables();
 
     // ローカル単一ユーザー向けに軽量な Tokio ランタイム (Worker 2スレッド / Blocking 最大4スレッド) を構成してスレッド・メモリ消費を削減
@@ -902,7 +947,7 @@ pub fn run() {
       #[cfg(target_os = "windows")]
       {
         win_builder = win_builder.additional_browser_args(
-          "--disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-default-apps --no-pings --disable-extensions --disable-speech-api --renderer-process-limit=1 --disk-cache-size=25165824 --media-cache-size=16777216 --disable-features=msEdgeLLM,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,AutofillServerCommunication,CertificateTransparencyComponentUpdater,BackForwardCache --js-flags=\"--optimize-for-size --max-old-space-size=256\"",
+          "--disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-default-apps --no-pings --disable-extensions --disable-speech-api --renderer-process-limit=1 --disk-cache-size=25165824 --media-cache-size=16777216 --enable-features=QuickIntensiveWakeUpThrottlingAfterLoading --disable-features=msEdgeLLM,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,AutofillServerCommunication,CertificateTransparencyComponentUpdater,BackForwardCache --js-flags=\"--optimize-for-size --max-old-space-size=256\"",
         );
       }
       let main_window = win_builder.build()?;
@@ -927,6 +972,7 @@ pub fn run() {
               win_native::trim_process_working_set();
             }
             tauri::WindowEvent::Focused(true) => {
+              VISIBILITY_GEN.fetch_add(1, Ordering::SeqCst);
               let _ = win_for_events.with_webview(|webview| {
                 let controller = webview.controller();
                 win_native::resume_webview(&controller);
@@ -950,30 +996,20 @@ pub fn run() {
       #[cfg(not(target_os = "windows"))]
       let _ = main_window;
 
-      // Adaptive lightweight battery monitor (表示中30秒 / 最小化・非表示時90秒間隔でCPUウェイクアップを最小化)
-      let app_handle = app.handle().clone();
-      tauri::async_runtime::spawn(async move {
-        let mut last_battery = server::check_windows_battery_power();
-        loop {
-          let is_idle = app_handle
-            .get_webview_window("main")
-            .map(|w| w.is_minimized().unwrap_or(false) || !w.is_visible().unwrap_or(true))
-            .unwrap_or(true);
-          let wait_secs = if is_idle { 90 } else { 30 };
-          tokio::time::sleep(Duration::from_secs(wait_secs)).await;
-          let current = server::check_windows_battery_power();
-          if current != last_battery {
-            last_battery = current;
-            if let Some(win) = app_handle.get_webview_window("main") {
-              let js = format!(
-                "if (window.__dispatchPowerStateChange) {{ window.__dispatchPowerStateChange({{ onBattery: {} }}); }}",
-                if current { "true" } else { "false" }
-              );
-              let _ = win.eval(&js);
-            }
-          }
+      // 完全イベント駆動 AC/バッテリー電源監視（PowerSettingRegisterNotification / アイドル時 CPU ウェイクアップ 0 回）
+      let power_app_handle = app.handle().clone();
+      let registered_event_power = win_native::register_power_source_listener(move |on_battery| {
+        if let Some(win) = power_app_handle.get_webview_window("main") {
+          let js = format!(
+            "if (window.__dispatchPowerStateChange) {{ window.__dispatchPowerStateChange({{ onBattery: {} }}); }}",
+            if on_battery { "true" } else { "false" }
+          );
+          let _ = win.eval(&js);
         }
       });
+      if !registered_event_power {
+        log::debug!("Event-driven power listener unavailable on this platform");
+      }
 
       // Automatic update check 5 seconds after launch in release builds
       if !cfg!(debug_assertions) {

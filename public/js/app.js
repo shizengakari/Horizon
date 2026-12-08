@@ -117,6 +117,13 @@ if (typeof window !== 'undefined' && !window.desktopAPI) {
         fetch('/api/desktop/trim-memory', { method: 'POST' }).catch(() => {});
       });
     },
+    setVisibilityState: (hidden) => {
+      fetch('/api/desktop/visibility', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hidden: Boolean(hidden) })
+      }).catch(() => {});
+    },
     checkForUpdates: async () => {
       try {
         return await invokeTauri('check_for_updates');
@@ -1898,9 +1905,12 @@ async function setupBatteryManager() {
     }
   }).catch(() => {});
 
-  // バックグラウンド・最小化時のリソース最適化（非表示時は進行中のアニメーション・ポーリング・動画再生を休止）
+  // バックグラウンド・最小化・完全遮蔽時のリソース最適化（非表示時は進行中のアニメーション・ポーリング・動画再生を休止し WebView2 を遅延自動サスペンド）
   document.addEventListener('visibilitychange', () => {
     document.body.classList.toggle('app-hidden', document.hidden);
+    if (window.desktopAPI && typeof window.desktopAPI.setVisibilityState === 'function') {
+      window.desktopAPI.setVisibilityState(document.hidden);
+    }
     if (document.hidden) {
       // 画面非表示時はすべての動画・音声の再生を一時停止してCPU・GPU・バッテリーを保護
       const activeVideos = document.querySelectorAll('video, audio');
@@ -1926,9 +1936,9 @@ async function setupBatteryManager() {
       if (typeof downloadManager !== 'undefined' && downloadManager.pollTimer) {
         downloadManager.stopPolling();
       }
-      // PDF表示中なら画面外ページのCanvas/VRAMを即時解放してバックグラウンドメモリを最小化
-      if (typeof pdfViewer !== 'undefined' && pdfViewer.pdfDoc) {
-        pdfViewer.evictDistantPages(pdfViewer.currentPage, 2);
+      // PDF表示中なら画面外ページのCanvas/画像/VRAMを即時解放してバックグラウンドメモリを最小化
+      if (typeof pdfViewer !== 'undefined' && pdfViewer.isDocumentOpen()) {
+        pdfViewer.evictDistantPages(pdfViewer.currentPage, 4, { protectVisible: false });
       }
     } else {
       // 画面復帰時、フラグを解除
@@ -1936,6 +1946,11 @@ async function setupBatteryManager() {
       suspendedVideos.forEach(v => {
         delete v.dataset.pausedByVisibility;
       });
+
+      // PDF表示中なら画面内の未描画ページを即座に再描画して白抜けを防止
+      if (typeof pdfViewer !== 'undefined' && pdfViewer.isDocumentOpen()) {
+        pdfViewer.ensureVisiblePagesRendered();
+      }
 
       // 進行中のダウンロードがあれば速やかにポーリングを再開
       if (typeof downloadManager !== 'undefined' && downloadManager.jobs && downloadManager.jobs.some(j => j.status === 'downloading')) {
@@ -1950,6 +1965,9 @@ async function setupBatteryManager() {
   });
   window.addEventListener('focus', () => {
     document.body.classList.remove('app-unfocused');
+    if (typeof pdfViewer !== 'undefined' && pdfViewer.isDocumentOpen()) {
+      pdfViewer.ensureVisiblePagesRendered();
+    }
   });
 
   window.evaluateAppBatterySaving = evaluateBatterySaving;
@@ -5845,6 +5863,12 @@ const pdfViewer = {
   pdfDoc: null,
   pdfWorker: null,
   loadingTask: null,
+  engine: 'native', // 'native' (Windows Direct2D GPU省電力) | 'pdfjs' (文字選択・フォールバック)
+  nativeSupported: true,
+  nativeKey: null,
+  nativePageSizes: [],
+  currentUrl: null,
+  currentFileMeta: null,
   loadToken: 0,
   numPages: 0,
   currentPage: 1,
@@ -5854,6 +5878,8 @@ const pdfViewer = {
   effectiveScale: 1.0,
   prefs: loadPdfViewerPrefs(),
   renderedPages: new Set(),
+  inFlightPages: new Set(),
+  intersectingPages: new Set(),
   pageProxies: new Map(),
   renderTasks: new Map(),
   textLayerTasks: new Map(),
@@ -5865,6 +5891,10 @@ const pdfViewer = {
   scrollRaf: null,
   optionsOpen: false,
   controlsBound: false,
+
+  isDocumentOpen() {
+    return Boolean(this.pdfDoc || (this.engine === 'native' && this.nativeKey && this.numPages > 0));
+  },
 
   async ensureLib() {
     if (!this.libPromise) {
@@ -5910,10 +5940,14 @@ const pdfViewer = {
     const rotateBtn = document.getElementById('pdf-rotate-btn');
     const optionsBtn = document.getElementById('pdf-view-options-btn');
     const optionsPopover = document.getElementById('pdf-options-popover');
+    const engineNativeBtn = document.getElementById('pdf-engine-native-btn');
+    const engineTextBtn = document.getElementById('pdf-engine-text-btn');
     const host = document.getElementById('pdf-viewer-host');
 
     if (prevBtn) prevBtn.addEventListener('click', () => this.stepSpread(-1));
     if (nextBtn) nextBtn.addEventListener('click', () => this.stepSpread(1));
+    if (engineNativeBtn) engineNativeBtn.addEventListener('click', () => this.switchEngine('native'));
+    if (engineTextBtn) engineTextBtn.addEventListener('click', () => this.switchEngine('pdfjs'));
 
     if (optionsBtn) {
       optionsBtn.addEventListener('click', (e) => {
@@ -5972,7 +6006,7 @@ const pdfViewer = {
 
     if (rotateBtn) {
       rotateBtn.addEventListener('click', () => {
-        if (!this.pdfDoc) return;
+        if (!this.isDocumentOpen()) return;
         this.rotation = (this.rotation + 90) % 360;
         this.rebuildLayout(this.currentPage);
       });
@@ -5996,12 +6030,12 @@ const pdfViewer = {
 
       if (typeof ResizeObserver !== 'undefined') {
         this.resizeObserver = new ResizeObserver(() => {
-          if (!this.pdfDoc) return;
+          if (!this.isDocumentOpen()) return;
           if (this.prefs.zoomMode === 'custom') return;
           if (this.resizeTimer) clearTimeout(this.resizeTimer);
           this.resizeTimer = setTimeout(() => {
             this.resizeTimer = null;
-            if (this.pdfDoc && this.prefs.zoomMode !== 'custom') {
+            if (this.isDocumentOpen() && this.prefs.zoomMode !== 'custom') {
               this.rebuildLayout(this.currentPage);
             }
           }, 120);
@@ -6012,7 +6046,7 @@ const pdfViewer = {
 
     document.addEventListener('keydown', (e) => {
       const modal = document.getElementById('pdf-modal');
-      if (!modal || !modal.classList.contains('open') || !this.pdfDoc) return;
+      if (!modal || !modal.classList.contains('open') || !this.isDocumentOpen()) return;
       const activeTag = (document.activeElement?.tagName || '').toLowerCase();
       if (activeTag === 'input' || activeTag === 'textarea') return;
 
@@ -6049,11 +6083,17 @@ const pdfViewer = {
     const pageTotal = document.getElementById('pdf-page-total');
     const prevBtn = document.getElementById('pdf-prev-page-btn');
     const nextBtn = document.getElementById('pdf-next-page-btn');
+    const engineNativeBtn = document.getElementById('pdf-engine-native-btn');
+    const engineTextBtn = document.getElementById('pdf-engine-text-btn');
+    const engineSection = document.getElementById('pdf-engine-section');
 
     if (singleBtn) singleBtn.classList.toggle('active', this.prefs.pageMode === 'single');
     if (twoBtn) twoBtn.classList.toggle('active', this.prefs.pageMode === 'two-page');
     if (fitPageBtn) fitPageBtn.classList.toggle('active', this.prefs.zoomMode === 'fit-page');
     if (fitWidthBtn) fitWidthBtn.classList.toggle('active', this.prefs.zoomMode === 'fit-width');
+    if (engineNativeBtn) engineNativeBtn.classList.toggle('active', this.engine === 'native');
+    if (engineTextBtn) engineTextBtn.classList.toggle('active', this.engine === 'pdfjs');
+    if (engineSection) engineSection.style.display = this.nativeSupported ? '' : 'none';
     if (zoomLabel) zoomLabel.textContent = `${Math.round((this.effectiveScale || 1) * 100)}%`;
     if (pageTotal) pageTotal.textContent = this.numPages > 0 ? String(this.numPages) : '-';
     if (pageInput && document.activeElement !== pageInput) {
@@ -6063,18 +6103,37 @@ const pdfViewer = {
     if (nextBtn) nextBtn.disabled = this.numPages <= 0 || this.currentPage >= this.numPages;
   },
 
+  async switchEngine(targetEngine) {
+    if (targetEngine !== 'native' && targetEngine !== 'pdfjs') return;
+    if (this.engine === targetEngine && this.isDocumentOpen()) {
+      this.setOptionsPopoverOpen(false);
+      return;
+    }
+    if (!this.currentUrl) return;
+    const keepPage = this.currentPage || 1;
+    const keepRotation = this.rotation || 0;
+    const url = this.currentUrl;
+    const meta = this.currentFileMeta;
+    this.setOptionsPopoverOpen(false);
+    await this.open(url, null, meta, {
+      preferredEngine: targetEngine,
+      startPage: keepPage,
+      startRotation: keepRotation
+    });
+  },
+
   updatePrefs(partial, { debounced = false } = {}) {
     this.prefs = savePdfViewerPrefs(partial);
     if (this.prefs.zoomMode === 'custom') {
       this.effectiveScale = this.prefs.scale;
     }
     this.syncToolbarUI();
-    if (!this.pdfDoc) return;
+    if (!this.isDocumentOpen()) return;
     if (debounced) {
       if (this.zoomTimer) clearTimeout(this.zoomTimer);
       this.zoomTimer = setTimeout(() => {
         this.zoomTimer = null;
-        if (this.pdfDoc) this.rebuildLayout(this.currentPage);
+        if (this.isDocumentOpen()) this.rebuildLayout(this.currentPage);
       }, 90);
     } else {
       if (this.zoomTimer) {
@@ -6092,7 +6151,7 @@ const pdfViewer = {
   },
 
   stepSpread(direction) {
-    if (!this.pdfDoc || this.numPages <= 0) return;
+    if (!this.isDocumentOpen() || this.numPages <= 0) return;
     const spreads = buildPdfPageSpreads(this.numPages, this.prefs.pageMode, this.prefs.coverPage);
     let idx = spreads.findIndex(row => row.includes(this.currentPage));
     if (idx < 0) idx = 0;
@@ -6110,6 +6169,65 @@ const pdfViewer = {
     host.scrollTo({ top: targetTop, behavior: smooth ? 'smooth' : 'auto' });
     this.currentPage = pageNum;
     this.syncToolbarUI();
+    this.ensureVisiblePagesRendered();
+  },
+
+  getViewportVisiblePages(marginPx = 240) {
+    const visible = new Set();
+    const host = document.getElementById('pdf-viewer-host');
+    const pagesContainer = document.getElementById('pdf-pages-container');
+    if (!host || !pagesContainer || this.numPages <= 0) return visible;
+    const hostTop = host.scrollTop || 0;
+    const hostHeight = host.clientHeight || window.innerHeight || 800;
+    const viewMin = hostTop - marginPx;
+    const viewMax = hostTop + hostHeight + marginPx;
+    const rows = pagesContainer.querySelectorAll('.pdf-spread-row');
+    rows.forEach((row) => {
+      const top = row.offsetTop || 0;
+      const bottom = top + (row.offsetHeight || 0);
+      if (bottom >= viewMin && top <= viewMax) {
+        row.querySelectorAll('.pdf-page-slot').forEach((slot) => {
+          const p = parseInt(slot.dataset?.pageNumber, 10);
+          if (Number.isFinite(p)) visible.add(p);
+        });
+      }
+    });
+    return visible;
+  },
+
+  hasLivePageVisual(slot) {
+    if (!slot || typeof slot.querySelector !== 'function') return false;
+    const existingCanvas = slot.querySelector('canvas.pdf-page-canvas');
+    if (existingCanvas && existingCanvas.width > 0 && existingCanvas.height > 0) return true;
+    const existingImg = slot.querySelector('img.pdf-page-img');
+    if (existingImg && existingImg.src && (existingImg.complete ? existingImg.naturalWidth > 0 : true)) {
+      return true;
+    }
+    return false;
+  },
+
+  ensureVisiblePagesRendered() {
+    if (!this.isDocumentOpen() || this.numPages <= 0) return;
+    const token = this.loadToken;
+    const marginPx = (typeof state !== 'undefined' && state.isBatterySaving) ? 220 : 340;
+    const candidates = this.getViewportVisiblePages(marginPx);
+    this.intersectingPages.forEach((p) => candidates.add(p));
+    // スクロール位置から取得できない環境でも現在見開きを確実に描画対象に含める
+    if (candidates.size === 0 && this.currentPage >= 1 && this.currentPage <= this.numPages) {
+      candidates.add(this.currentPage);
+      if (this.prefs.pageMode === 'two-page' && this.currentPage + 1 <= this.numPages) {
+        candidates.add(this.currentPage + 1);
+      }
+    }
+    candidates.forEach((p) => {
+      if (this.inFlightPages.has(p) || this.renderTasks.has(p)) return;
+      const slot = this.pageSlotMap.get(p);
+      if (!slot) return;
+      if (!this.hasLivePageVisual(slot)) {
+        this.renderedPages.delete(p);
+        this.renderPage(p, token);
+      }
+    });
   },
 
   syncCurrentPageFromScroll() {
@@ -6137,10 +6255,12 @@ const pdfViewer = {
       this.currentPage = bestPage;
       this.syncToolbarUI();
     }
+    // IntersectionObserver の取りこぼしや退避後の白抜けをスクロール時に即時補完
+    this.ensureVisiblePagesRendered();
   },
 
   getMaxRenderedPages() {
-    return (typeof state !== 'undefined' && state.isBatterySaving) ? 4 : 6;
+    return (typeof state !== 'undefined' && state.isBatterySaving) ? 6 : 8;
   },
 
   getEffectiveDpr() {
@@ -6173,22 +6293,36 @@ const pdfViewer = {
         cv.height = 0;
         cv.remove();
       });
+      slot.querySelectorAll('img.pdf-page-img').forEach((img) => {
+        img.src = '';
+        img.remove();
+      });
       slot.querySelectorAll('.textLayer').forEach((el) => el.remove());
     }
+    this.inFlightPages.delete(pageNum);
     this.renderedPages.delete(pageNum);
   },
 
-  evictDistantPages(anchorPage = this.currentPage, maxKeep = this.getMaxRenderedPages()) {
-    const limit = Math.max(2, Number(maxKeep) || 6);
+  evictDistantPages(anchorPage = this.currentPage, maxKeep = this.getMaxRenderedPages(), { protectVisible = true } = {}) {
+    const limit = Math.max(2, Number(maxKeep) || 8);
     if (this.renderedPages.size <= limit) return;
     const anchor = Math.max(1, Number(anchorPage) || 1);
-    const ranked = Array.from(this.renderedPages).sort((a, b) => {
-      const distA = Math.abs(a - anchor);
-      const distB = Math.abs(b - anchor);
-      return distB - distA;
-    });
-    const toRemove = ranked.slice(0, this.renderedPages.size - limit);
-    toRemove.forEach((p) => this.unloadPage(p));
+    const protectedPages = new Set();
+    if (protectVisible) {
+      this.intersectingPages.forEach((p) => protectedPages.add(p));
+      this.getViewportVisiblePages(120).forEach((p) => protectedPages.add(p));
+      protectedPages.add(anchor);
+      if (this.prefs.pageMode === 'two-page' && anchor + 1 <= this.numPages) {
+        protectedPages.add(anchor + 1);
+      }
+    }
+    // 画面内に見えているページは絶対に退避対象にせず、画面外の遠いページだけを解放する
+    const evictable = Array.from(this.renderedPages)
+      .filter((p) => !protectedPages.has(p))
+      .sort((a, b) => Math.abs(b - anchor) - Math.abs(a - anchor));
+    const excess = this.renderedPages.size - limit;
+    if (excess <= 0 || evictable.length === 0) return;
+    evictable.slice(0, excess).forEach((p) => this.unloadPage(p));
   },
 
   cancelRenderTasks() {
@@ -6210,8 +6344,14 @@ const pdfViewer = {
         cv.height = 0;
         cv.remove();
       });
+      slot.querySelectorAll('img.pdf-page-img').forEach((img) => {
+        img.src = '';
+        img.remove();
+      });
       slot.querySelectorAll('.textLayer').forEach((el) => el.remove());
     });
+    this.inFlightPages.clear();
+    this.intersectingPages.clear();
     this.renderedPages.clear();
     if (this.observer) {
       this.observer.disconnect();
@@ -6249,16 +6389,25 @@ const pdfViewer = {
       try { this.pdfWorker.destroy(); } catch (_) {}
       this.pdfWorker = null;
     }
+    if (this.nativeKey) {
+      this.nativeKey = null;
+      this.nativePageSizes = [];
+      if (typeof fetch === 'function') {
+        fetch('/api/pdf/native/close', { method: 'POST' }).catch(() => {});
+      }
+    }
 
     const pagesContainer = document.getElementById('pdf-pages-container');
     if (pagesContainer) pagesContainer.innerHTML = '';
   },
 
-  async open(url, onReady) {
+  async open(url, onReady, fileMeta = null, { preferredEngine = 'native', startPage = 1, startRotation = 0 } = {}) {
     this.bindControls();
     this.prefs = loadPdfViewerPrefs();
     await this.destroy();
     const token = ++this.loadToken;
+    this.currentUrl = url;
+    this.currentFileMeta = fileMeta;
 
     const toolbar = document.getElementById('pdf-viewer-toolbar');
     const host = document.getElementById('pdf-viewer-host');
@@ -6271,7 +6420,45 @@ const pdfViewer = {
     if (pagesContainer) pagesContainer.innerHTML = '';
     this.syncToolbarUI();
 
+    // 1. Windows 標準 Direct2D ネイティブ PDF エンジン（PDF.js / Worker 不要で超省電力・低メモリ）
+    if (preferredEngine === 'native' && this.nativeSupported && typeof fetch === 'function') {
+      try {
+        const qs = new URLSearchParams();
+        if (fileMeta?.id) qs.set('id', String(fileMeta.id));
+        if (fileMeta?.courseId) qs.set('courseId', String(fileMeta.courseId));
+        if (fileMeta?.name) qs.set('name', String(fileMeta.name));
+        if (url) qs.set('url', String(url));
+        const infoRes = await fetch(`/api/pdf/native/info?${qs.toString()}`);
+        if (token !== this.loadToken) return;
+        if (infoRes.ok) {
+          const info = await infoRes.json();
+          if (token !== this.loadToken) return;
+          if (info && info.supported === false) {
+            this.nativeSupported = false;
+          } else if (info && info.success && info.numPages > 0 && info.cacheKey) {
+            this.engine = 'native';
+            this.nativeKey = info.cacheKey;
+            this.numPages = info.numPages;
+            this.basePageWidth = info.baseWidth || 595;
+            this.basePageHeight = info.baseHeight || 842;
+            this.nativePageSizes = Array.isArray(info.pageSizes) ? info.pageSizes : [];
+            this.currentPage = Math.min(this.numPages, Math.max(1, startPage || 1));
+            this.rotation = startRotation || 0;
+            await this.rebuildLayout(this.currentPage, token);
+            if (token === this.loadToken && typeof onReady === 'function') {
+              onReady();
+            }
+            return;
+          }
+        }
+      } catch (_) {
+        // ネイティブエンジン利用不可環境は静かに PDF.js へフォールバック
+      }
+    }
+
+    // 2. 文字選択モードまたは非Windows環境フォールバック: PDF.js
     try {
+      this.engine = 'pdfjs';
       const pdfjsLib = await this.ensureLib();
       if (token !== this.loadToken) return;
 
@@ -6301,8 +6488,8 @@ const pdfViewer = {
 
       this.pdfDoc = pdfDoc;
       this.numPages = pdfDoc.numPages || 0;
-      this.currentPage = 1;
-      this.rotation = 0;
+      this.currentPage = Math.min(this.numPages || 1, Math.max(1, startPage || 1));
+      this.rotation = startRotation || 0;
 
       if (this.numPages > 0) {
         const firstPage = await pdfDoc.getPage(1);
@@ -6312,7 +6499,7 @@ const pdfViewer = {
         this.basePageHeight = baseVp.height || 842;
       }
 
-      await this.rebuildLayout(1, token);
+      await this.rebuildLayout(this.currentPage, token);
       if (token === this.loadToken && typeof onReady === 'function') {
         onReady();
       }
@@ -6333,7 +6520,7 @@ const pdfViewer = {
   },
 
   async rebuildLayout(preservePage = 1, token = this.loadToken) {
-    if (!this.pdfDoc || token !== this.loadToken) return;
+    if (!this.isDocumentOpen() || token !== this.loadToken) return;
     const host = document.getElementById('pdf-viewer-host');
     const pagesContainer = document.getElementById('pdf-pages-container');
     if (!host || !pagesContainer) return;
@@ -6400,10 +6587,13 @@ const pdfViewer = {
       const marginPx = (typeof state !== 'undefined' && state.isBatterySaving) ? 240 : 380;
       this.observer = new IntersectionObserver((entries) => {
         entries.forEach((entry) => {
-          if (!entry.isIntersecting) return;
           const p = parseInt(entry.target.dataset.pageNumber, 10);
-          if (Number.isFinite(p)) {
+          if (!Number.isFinite(p)) return;
+          if (entry.isIntersecting) {
+            this.intersectingPages.add(p);
             this.renderPage(p, token);
+          } else {
+            this.intersectingPages.delete(p);
           }
         });
       }, {
@@ -6422,15 +6612,95 @@ const pdfViewer = {
   },
 
   async renderPage(pageNum, token = this.loadToken) {
-    if (!this.pdfDoc || token !== this.loadToken) return;
-    if (this.renderedPages.has(pageNum) || this.renderTasks.has(pageNum)) return;
+    if (!this.isDocumentOpen() || token !== this.loadToken) return;
+    if (this.inFlightPages.has(pageNum) || this.renderTasks.has(pageNum)) return;
 
     const slot = this.pageSlotMap.get(pageNum);
     if (!slot) return;
 
+    if (this.renderedPages.has(pageNum) && this.hasLivePageVisual(slot)) {
+      return;
+    }
+
     const scale = this.effectiveScale || 1.0;
     const rotation = this.rotation || 0;
-    this.renderedPages.add(pageNum);
+    this.inFlightPages.add(pageNum);
+
+    // Windows ネイティブ Direct2D レンダリングパス（JS/Worker/Canvas2D ゼロで超省電力）
+    if (this.engine === 'native' && this.nativeKey) {
+      try {
+        const sz = this.nativePageSizes[pageNum - 1];
+        const rawW = (sz && sz[0] > 1) ? sz[0] : (this.basePageWidth || 595);
+        const rawH = (sz && sz[1] > 1) ? sz[1] : (this.basePageHeight || 842);
+        const isSwapped = rotation === 90 || rotation === 270;
+        const unrotCssW = Math.max(1, Math.floor(rawW * scale));
+        const unrotCssH = Math.max(1, Math.floor(rawH * scale));
+        const slotCssW = isSwapped ? unrotCssH : unrotCssW;
+        const slotCssH = isSwapped ? unrotCssW : unrotCssH;
+
+        let dpr = this.getEffectiveDpr();
+        const rawPixels = unrotCssW * unrotCssH * dpr * dpr;
+        if (rawPixels > MAX_PDF_CANVAS_PIXELS) {
+          dpr = Math.max(0.75, dpr * Math.sqrt(MAX_PDF_CANVAS_PIXELS / rawPixels));
+        }
+        const pxW = Math.max(64, Math.min(3200, Math.round(unrotCssW * dpr)));
+        const pxH = Math.max(64, Math.min(3200, Math.round(unrotCssH * dpr)));
+
+        slot.style.width = `${slotCssW}px`;
+        slot.style.height = `${slotCssH}px`;
+
+        const img = document.createElement('img');
+        img.className = 'pdf-page-img';
+        img.decoding = 'async';
+        img.draggable = false;
+        img.alt = `ページ ${pageNum}`;
+        img.style.width = `${unrotCssW}px`;
+        img.style.height = `${unrotCssH}px`;
+        if (rotation !== 0) {
+          img.style.position = 'absolute';
+          img.style.left = '50%';
+          img.style.top = '50%';
+          img.style.transform = `translate(-50%, -50%) rotate(${rotation}deg)`;
+        }
+
+        const pageUrl = `/api/pdf/native/page?key=${encodeURIComponent(this.nativeKey)}&page=${pageNum}&w=${pxW}&h=${pxH}`;
+        await new Promise((resolve, reject) => {
+          img.onload = resolve;
+          img.onerror = () => reject(new Error('Native PDF page load failed'));
+          img.src = pageUrl;
+        });
+
+        if (token !== this.loadToken || !slot.isConnected) {
+          img.src = '';
+          this.renderedPages.delete(pageNum);
+          return;
+        }
+
+        slot.querySelectorAll('canvas').forEach((cv) => {
+          cv.width = 0;
+          cv.height = 0;
+          cv.remove();
+        });
+        slot.querySelectorAll('img.pdf-page-img').forEach((old) => {
+          old.src = '';
+          old.remove();
+        });
+        slot.querySelectorAll('.textLayer').forEach((el) => el.remove());
+        slot.appendChild(img);
+        this.renderedPages.add(pageNum);
+        this.evictDistantPages(this.currentPage);
+      } catch (_) {
+        this.renderedPages.delete(pageNum);
+      } finally {
+        this.inFlightPages.delete(pageNum);
+      }
+      return;
+    }
+
+    if (!this.pdfDoc) {
+      this.inFlightPages.delete(pageNum);
+      return;
+    }
 
     try {
       const pdfjsLib = await this.ensureLib();
@@ -6475,6 +6745,7 @@ const pdfViewer = {
       if (token !== this.loadToken || !slot.isConnected) {
         canvas.width = 0;
         canvas.height = 0;
+        this.renderedPages.delete(pageNum);
         try { page.cleanup(); } catch (_) {}
         return;
       }
@@ -6486,8 +6757,10 @@ const pdfViewer = {
       });
       slot.querySelectorAll('.textLayer').forEach(el => el.remove());
       slot.appendChild(canvas);
+      // 実際に描画済み Canvas が配置されたタイミングで初めて描画完了として記録
+      this.renderedPages.add(pageNum);
 
-      // 画面から遠く離れたページのCanvas/VRAMを自動解放してメモリ肥大化を防止
+      // 画面外に遠く離れたページのCanvas/VRAMだけを安全に解放（画面内ページは保護）
       this.evictDistantPages(this.currentPage);
 
       // テキスト選択レイヤーを重ねてコピー可能にする
@@ -6515,9 +6788,9 @@ const pdfViewer = {
       try { page.cleanup(); } catch (_) {}
     } catch (err) {
       this.renderTasks.delete(pageNum);
-      if (err?.name !== 'RenderingCancelledException') {
-        this.renderedPages.delete(pageNum);
-      }
+      this.renderedPages.delete(pageNum);
+    } finally {
+      this.inFlightPages.delete(pageNum);
     }
   }
 };
@@ -6735,7 +7008,7 @@ async function openPdfPreviewModal(fileUrl, fileName, fileId = null, courseId = 
 
   // タイムアウトによる安全なスピナー解除
   pdfSpinnerTimer = setTimeout(hideSpinner, 8000);
-  pdfViewer.open(resolvedUrl, hideSpinner);
+  pdfViewer.open(resolvedUrl, hideSpinner, currentPdfFile);
 }
 
 function closePdfModal(preserveNav = false) {

@@ -22,7 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use tower_http::cors::CorsLayer;
 
-pub const APP_VERSION: &str = "1.4.24";
+pub const APP_VERSION: &str = "1.4.25";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DownloadJob {
@@ -1184,7 +1184,7 @@ async fn ensure_pdf_cached(
 
     let cfg = load_config();
     let mut download_url = target_url.unwrap_or("").to_string();
-    if file_id != "" {
+    if !file_id.is_empty() && file_id.chars().all(|c| c.is_ascii_digit()) {
         if let Ok(fd) = state.canvas.resolve_file_download(file_id, course_id).await {
             if let Some(u) = fd.get("url").and_then(|v| v.as_str()) {
                 download_url = u.to_string();
@@ -2812,6 +2812,202 @@ async fn api_desktop_trim_memory() -> Json<Value> {
     Json(crate::trim_memory_impl(None))
 }
 
+async fn api_desktop_visibility(Json(payload): Json<Value>) -> Json<Value> {
+    let hidden = payload
+        .get("hidden")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Json(crate::set_visibility_state_impl(hidden))
+}
+
+/// Windows ネイティブ Direct2D PDF エンジン: PDF をキャッシュしてページ数・各ページ寸法を返す
+async fn api_native_pdf_info(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (state, params);
+        return Json(json!({ "success": false, "supported": false }));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut file_id = params
+            .get("id")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let mut target_url = params
+            .get("url")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let mut course_id = params
+            .get("courseId")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        if !target_url.is_empty() {
+            if file_id.is_empty() {
+                if let Some(c) = RE_URL_FILE_ID.captures(&target_url).and_then(|c| c.get(1)) {
+                    file_id = c.as_str().to_string();
+                }
+            }
+            if course_id.is_empty() {
+                if let Some(c) = RE_URL_COURSE_ID.captures(&target_url).and_then(|c| c.get(1)) {
+                    course_id = c.as_str().to_string();
+                }
+            }
+        }
+
+        if target_url.starts_with("/api/") {
+            let extracted_inner = url::Url::parse(&format!("http://127.0.0.1{}", target_url))
+                .ok()
+                .and_then(|u| {
+                    u.query_pairs()
+                        .find(|(k, _)| k == "url")
+                        .map(|(_, v)| v.into_owned())
+                })
+                .unwrap_or_default();
+            target_url = extracted_inner;
+        }
+
+        // file_id がある場合は pdf_cache を使い、外部URL直接PDFはハッシュキーでキャッシュ
+        let cache_key = if !file_id.is_empty() {
+            file_id.clone()
+        } else if !target_url.is_empty() {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            target_url.hash(&mut h);
+            format!("ext_{:016x}", h.finish())
+        } else {
+            return Json(json!({ "success": false, "supported": true, "error": "PDF ID または URL が必要です" }));
+        };
+
+        let cached_path = match ensure_pdf_cached(
+            &state,
+            &cache_key,
+            if target_url.is_empty() {
+                None
+            } else {
+                Some(&target_url)
+            },
+            if course_id.is_empty() {
+                None
+            } else {
+                Some(&course_id)
+            },
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                return Json(json!({
+                    "success": false,
+                    "supported": true,
+                    "error": err
+                }));
+            }
+        };
+
+        let key_clone = cache_key.clone();
+        let path_clone = cached_path.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::win_native::open_native_pdf(&key_clone, &path_clone)
+        })
+        .await
+        {
+            Ok(Ok(info)) => Json(json!({
+                "success": true,
+                "supported": true,
+                "cacheKey": cache_key,
+                "numPages": info.num_pages,
+                "baseWidth": info.base_width,
+                "baseHeight": info.base_height,
+                "pageSizes": info.page_sizes
+            })),
+            Ok(Err(err)) => Json(json!({
+                "success": false,
+                "supported": true,
+                "error": err
+            })),
+            Err(err) => Json(json!({
+                "success": false,
+                "supported": true,
+                "error": err.to_string()
+            })),
+        }
+    }
+}
+
+/// Windows ネイティブ Direct2D PDF エンジン: 指定ページを GPU 描画して PNG で返す
+async fn api_native_pdf_page(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let cache_key = params
+        .get("key")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let page_num = params
+        .get("page")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let width = params
+        .get("w")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(800);
+    let height = params
+        .get("h")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1130);
+
+    if cache_key.is_empty()
+        || cache_key.contains("..")
+        || cache_key.contains('/')
+        || cache_key.contains('\\')
+        || page_num == 0
+    {
+        return (StatusCode::BAD_REQUEST, "Invalid PDF render parameters").into_response();
+    }
+
+    let fallback_path = state.pdf_cache_dir.join(format!("{}.pdf", cache_key));
+    let key_clone = cache_key.clone();
+    match tokio::task::spawn_blocking(move || {
+        crate::win_native::render_native_pdf_page(
+            &key_clone,
+            if fallback_path.exists() {
+                Some(fallback_path.as_path())
+            } else {
+                None
+            },
+            page_num,
+            width,
+            height,
+        )
+    })
+    .await
+    {
+        Ok(Ok(png_bytes)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "private, max-age=300"),
+            ],
+            png_bytes,
+        )
+            .into_response(),
+        Ok(Err(err)) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn api_native_pdf_close() -> Json<Value> {
+    crate::win_native::close_native_pdf();
+    crate::win_native::trim_process_working_set();
+    Json(json!({ "success": true }))
+}
+
 const EMBED_INDEX_HTML: &str = include_str!("../../public/index.html");
 const EMBED_STYLE_CSS: &str = include_str!("../../public/css/style.css");
 const EMBED_APP_JS: &str = include_str!("../../public/js/app.js");
@@ -3090,6 +3286,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/desktop/share-file", post(api_desktop_share_file))
         .route("/api/desktop/trim-memory", post(api_desktop_trim_memory))
+        .route("/api/desktop/visibility", post(api_desktop_visibility))
+        .route("/api/pdf/native/info", get(api_native_pdf_info))
+        .route("/api/pdf/native/page", get(api_native_pdf_page))
+        .route("/api/pdf/native/close", post(api_native_pdf_close))
         .fallback(serve_embedded_or_disk)
         .layer(DefaultBodyLimit::max(250 * 1024 * 1024))
         .layer(CorsLayer::permissive())

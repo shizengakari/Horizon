@@ -120,10 +120,9 @@ impl CanvasService {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(25))
-            .pool_max_idle_per_host(4)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .tcp_keepalive(Duration::from_secs(60))
-            .user_agent("Horizon-Rust/1.4.24")
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(15))
+            .user_agent("Horizon-Rust/1.4.25")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 

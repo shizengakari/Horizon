@@ -994,28 +994,21 @@ a:hover {
   opacity: 1;
 }
 
-/* アップデート通知バナー */
+/* アップデート通知バナー（静的スタイルでGPU 60fps常時稼働を防止） */
 .header-update-banner {
   display: flex;
   align-items: center;
   gap: 10px;
   background: rgba(138, 180, 248, 0.14);
-  border: 1px solid rgba(138, 180, 248, 0.4);
+  border: 1px solid rgba(138, 180, 248, 0.45);
   border-radius: var(--radius-full);
   padding: 4px 12px 4px 10px;
   margin-right: 8px;
-  animation: bannerPulse 2s ease-in-out infinite alternate;
-}
-
-@keyframes bannerPulse {
-  from { border-color: rgba(138, 180, 248, 0.4); box-shadow: 0 0 4px rgba(138, 180, 248, 0.1); }
-  to { border-color: rgba(138, 180, 248, 0.8); box-shadow: 0 0 12px rgba(138, 180, 248, 0.35); }
 }
 
 .update-icon {
   color: var(--accent-primary);
   flex-shrink: 0;
-  animation: spin 3s linear infinite;
 }
 
 .update-banner-text {
@@ -4185,10 +4178,25 @@ a:hover {
   box-shadow: 0 2px 12px rgba(15, 23, 42, 0.14);
 }
 
-.pdf-page-canvas {
+.pdf-page-canvas,
+.pdf-page-img {
   display: block;
   position: relative;
   z-index: 1;
+}
+
+.pdf-page-img {
+  user-select: none;
+  -webkit-user-drag: none;
+  background: #ffffff;
+}
+
+/* 長いリストの画面外レイアウト・描画をスキップしてCPU/GPUバッテリー消費を削減 */
+.assignment-card,
+.material-item-card,
+.announcement-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
 }
 
 .pdf-page-number-badge {

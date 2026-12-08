@@ -1,6 +1,6 @@
 [package]
 name = "horizon"
-version = "1.4.23"
+version = "1.4.24"
 description = "Horizon - Rust Native Desktop Client"
 authors = ["shizengakari"]
 license = "MIT"

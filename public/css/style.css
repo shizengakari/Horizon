@@ -162,6 +162,33 @@
   --shadow-inner: inset 0 1px 0 rgba(255, 255, 255, 0.95);
 }
 
+/* ==========================================================================
+   UNIFIED ICON SYSTEM (全アイコンの線幅統一・フルHD高精細レンダリング)
+   ========================================================================== */
+svg:not(.dl-progress-ring):not(.no-icon-norm)[stroke] {
+  shape-rendering: geometricPrecision;
+  overflow: visible;
+}
+
+svg:not(.dl-progress-ring):not(.no-icon-norm)[stroke] :is(path, line, polyline, polygon, rect, circle, ellipse) {
+  vector-effect: non-scaling-stroke;
+  stroke-width: 1.8px !important;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+svg:not(.dl-progress-ring):not(.no-icon-norm)[stroke][width="12"] :is(path, line, polyline, polygon, rect, circle, ellipse),
+svg:not(.dl-progress-ring):not(.no-icon-norm)[stroke][width="13"] :is(path, line, polyline, polygon, rect, circle, ellipse) {
+  stroke-width: 1.6px !important;
+}
+
+svg:not(.dl-progress-ring):not(.no-icon-norm)[stroke][width="26"] :is(path, line, polyline, polygon, rect, circle, ellipse),
+svg:not(.dl-progress-ring):not(.no-icon-norm)[stroke][width="28"] :is(path, line, polyline, polygon, rect, circle, ellipse),
+svg:not(.dl-progress-ring):not(.no-icon-norm)[stroke][width="32"] :is(path, line, polyline, polygon, rect, circle, ellipse),
+svg:not(.dl-progress-ring):not(.no-icon-norm)[stroke][width="48"] :is(path, line, polyline, polygon, rect, circle, ellipse) {
+  stroke-width: 2px !important;
+}
+
 /* ライトテーマ：メタピルバッジ（日時・配点・投稿者）の視認性確保 */
 [data-theme="light"] .assignment-due-time,
 [data-theme="light"] .announcement-time-badge,
@@ -2435,8 +2462,8 @@ a:hover {
 }
 
 .action-chip-btn svg {
-  width: 14px;
-  height: 14px;
+  width: 15px;
+  height: 15px;
   flex-shrink: 0;
 }
 
@@ -3876,9 +3903,9 @@ a:hover {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 34px;
-  padding: 0 4px;
-  border-radius: 10px;
+  height: 36px;
+  padding: 0 5px;
+  border-radius: 11px;
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
@@ -3910,8 +3937,8 @@ a:hover {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 26px;
-  min-width: 26px;
+  height: 28px;
+  min-width: 28px;
   padding: 0 5px;
   border-radius: 7px;
   border: 1px solid transparent;
@@ -3949,23 +3976,6 @@ a:hover {
   outline: none;
   box-shadow: 0 0 0 2px var(--accent-primary-glow);
   border-color: var(--accent-primary);
-}
-
-.pdf-slider-knob {
-  fill: var(--bg-card);
-  transition: fill 0.12s ease;
-}
-
-.pdf-tool-btn:hover .pdf-slider-knob {
-  fill: var(--bg-card-hover);
-}
-
-.pdf-tool-btn.active .pdf-slider-knob {
-  fill: var(--bg-surface);
-}
-
-[data-theme="light"] .pdf-slider-knob {
-  fill: var(--bg-input);
 }
 
 .pdf-tool-btn:disabled {

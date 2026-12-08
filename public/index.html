@@ -21,7 +21,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+JP:wght@400;500;700&family=Plus+Jakarta+Sans:wght@500;600;700&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="css/style.css?v=1.4.23">
+  <link rel="stylesheet" href="css/style.css?v=1.4.24">
 </head>
 <body>
   <canvas id="confetti-canvas" width="0" height="0"></canvas>
@@ -648,11 +648,11 @@
       <div class="modal-header pdf-unified-header">
         <div class="pdf-header-left">
           <button type="button" class="modal-back-btn" style="display: none;">
-            <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
+            <svg width="15" height="15" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
             <span class="modal-back-label">戻る</span>
           </button>
           <span class="pdf-file-icon-badge" aria-hidden="true">
-            <svg id="pdf-modal-type-icon" width="15" height="15" fill="none" stroke="var(--status-urgent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+            <svg id="pdf-modal-type-icon" width="16" height="16" fill="none" stroke="var(--status-urgent)" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
           </span>
           <span class="pdf-modal-title-text" id="pdf-modal-title">PDFプレビュー</span>
         </div>
@@ -661,7 +661,7 @@
           <div class="pdf-toolbar pdf-toolbar-inline" id="pdf-viewer-toolbar" style="display: none;">
             <div class="pdf-toolbar-group pdf-nav-group">
               <button type="button" class="pdf-tool-btn" id="pdf-prev-page-btn" aria-label="前のページ">
-                <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
+                <svg width="16" height="16" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
               </button>
               <div class="pdf-page-indicator">
                 <input type="text" inputmode="numeric" id="pdf-page-input" class="pdf-page-input" value="1" aria-label="現在のページ">
@@ -669,7 +669,7 @@
                 <span id="pdf-page-total" class="pdf-page-total">-</span>
               </div>
               <button type="button" class="pdf-tool-btn" id="pdf-next-page-btn" aria-label="次のページ">
-                <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg>
+                <svg width="16" height="16" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg>
               </button>
             </div>
 
@@ -677,11 +677,11 @@
 
             <div class="pdf-toolbar-group pdf-zoom-group">
               <button type="button" class="pdf-tool-btn" id="pdf-zoom-out-btn" aria-label="縮小">
-                <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" viewBox="0 0 24 24"><line x1="6" y1="12" x2="18" y2="12"/></svg>
+                <svg width="16" height="16" fill="none" stroke="currentColor" viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/></svg>
               </button>
               <button type="button" id="pdf-zoom-label" class="pdf-zoom-label" aria-label="100%表示にリセット">100%</button>
               <button type="button" class="pdf-tool-btn" id="pdf-zoom-in-btn" aria-label="拡大">
-                <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" viewBox="0 0 24 24"><line x1="12" y1="6" x2="12" y2="18"/><line x1="6" y1="12" x2="18" y2="12"/></svg>
+                <svg width="16" height="16" fill="none" stroke="currentColor" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
               </button>
             </div>
 
@@ -689,22 +689,22 @@
 
             <div class="pdf-toolbar-group pdf-extra-group">
               <button type="button" class="pdf-tool-btn" id="pdf-rotate-btn" aria-label="90度回転">
-                <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+                <svg width="16" height="16" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
               </button>
               <div class="pdf-options-wrap">
                 <button type="button" class="pdf-tool-btn" id="pdf-view-options-btn" aria-label="表示設定" aria-expanded="false" aria-haspopup="true">
-                  <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><line x1="4" y1="8" x2="20" y2="8"/><circle cx="9" cy="8" r="2.2" class="pdf-slider-knob"/><line x1="4" y1="16" x2="20" y2="16"/><circle cx="15" cy="16" r="2.2" class="pdf-slider-knob"/></svg>
+                  <svg width="16" height="16" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M4 7h2.25"/><path d="M11.75 7H20"/><circle cx="9" cy="7" r="2.75"/><path d="M4 17h8.25"/><path d="M17.75 17H20"/><circle cx="15" cy="17" r="2.75"/></svg>
                 </button>
                 <div class="pdf-options-popover" id="pdf-options-popover" hidden role="menu" aria-label="表示設定">
                   <div class="pdf-options-section">
                     <span class="pdf-options-label">ページ表示</span>
                     <div class="pdf-segmented" role="group" aria-label="ページ表示レイアウト">
                       <button type="button" class="pdf-seg-btn" id="pdf-mode-single-btn" data-page-mode="single">
-                        <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="2"/></svg>
+                        <svg width="15" height="15" fill="none" stroke="currentColor" viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="2"/></svg>
                         <span>1ページ</span>
                       </button>
                       <button type="button" class="pdf-seg-btn active" id="pdf-mode-two-btn" data-page-mode="two-page">
-                        <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><rect x="3" y="4" width="7.5" height="16" rx="1.6"/><rect x="13.5" y="4" width="7.5" height="16" rx="1.6"/></svg>
+                        <svg width="15" height="15" fill="none" stroke="currentColor" viewBox="0 0 24 24"><rect x="3" y="4" width="7.5" height="16" rx="1.6"/><rect x="13.5" y="4" width="7.5" height="16" rx="1.6"/></svg>
                         <span>2ページ</span>
                       </button>
                     </div>
@@ -728,16 +728,16 @@
 
         <div class="pdf-header-right">
           <button type="button" class="action-chip-btn action-share" id="pdf-modal-share-btn" aria-label="共有">
-            <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+            <svg width="15" height="15" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
             <span>共有</span>
           </button>
           <button type="button" class="action-chip-btn action-download" id="pdf-modal-download-btn" aria-label="保存">
-            <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <svg width="15" height="15" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
             <span>保存</span>
           </button>
           <div class="pdf-header-sep"></div>
           <button class="icon-btn" id="pdf-modal-close-btn" aria-label="閉じる">
-            <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            <svg width="17" height="17" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
           </button>
         </div>
       </div>
@@ -892,7 +892,7 @@
   <div class="toast-container" id="toast-container"></div>
 
   <!-- アプリケーションロジック -->
-  <script src="js/app.js?v=1.4.23"></script>
+  <script src="js/app.js?v=1.4.24"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
@@ -907,7 +907,7 @@
           }
           return;
         }
-        navigator.serviceWorker.register('/sw.js?v=1.4.23').then((reg) => {
+        navigator.serviceWorker.register('/sw.js?v=1.4.24').then((reg) => {
           reg.update().catch(() => {});
         }).catch((err) => {
           console.debug('ServiceWorker registration skipped/failed:', err);

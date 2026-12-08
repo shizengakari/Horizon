@@ -91,6 +91,17 @@ if (typeof window !== 'undefined' && !window.desktopAPI) {
         return r.json();
       }
     },
+    shareFile: async ({ fileId = null, url = null, name = null, courseId = null } = {}) => {
+      return await invokeTauri('share_file', {
+        fileId: fileId != null ? String(fileId) : null,
+        url: url != null ? String(url) : null,
+        name: name != null ? String(name) : null,
+        courseId: courseId != null ? String(courseId) : null
+      });
+    },
+    trimMemory: () => {
+      invokeTauri('trim_memory').catch(() => {});
+    },
     checkForUpdates: async () => {
       try {
         return await invokeTauri('check_for_updates');
@@ -5812,9 +5823,12 @@ function computePdfRenderScale({ viewportWidth, viewportHeight, pageWidth, pageH
   return Math.min(4.0, Math.max(0.25, Math.min(fitWidth, fitHeight)));
 }
 
+const MAX_PDF_CANVAS_PIXELS = 4_500_000;
+
 const pdfViewer = {
   libPromise: null,
   pdfDoc: null,
+  pdfWorker: null,
   loadingTask: null,
   loadToken: 0,
   numPages: 0,
@@ -5825,13 +5839,16 @@ const pdfViewer = {
   effectiveScale: 1.0,
   prefs: loadPdfViewerPrefs(),
   renderedPages: new Set(),
+  pageProxies: new Map(),
   renderTasks: new Map(),
   textLayerTasks: new Map(),
   pageSlotMap: new Map(),
   observer: null,
   resizeObserver: null,
   resizeTimer: null,
+  zoomTimer: null,
   scrollRaf: null,
+  optionsOpen: false,
   controlsBound: false,
 
   async ensureLib() {
@@ -5849,6 +5866,18 @@ const pdfViewer = {
     return this.libPromise;
   },
 
+  setOptionsPopoverOpen(open) {
+    const next = Boolean(open);
+    this.optionsOpen = next;
+    const popover = document.getElementById('pdf-options-popover');
+    const trigger = document.getElementById('pdf-view-options-btn');
+    if (popover) popover.hidden = !next;
+    if (trigger) {
+      trigger.setAttribute('aria-expanded', next ? 'true' : 'false');
+      trigger.classList.toggle('active', next);
+    }
+  },
+
   bindControls() {
     if (this.controlsBound) return;
     this.controlsBound = true;
@@ -5864,10 +5893,34 @@ const pdfViewer = {
     const fitPageBtn = document.getElementById('pdf-fit-page-btn');
     const fitWidthBtn = document.getElementById('pdf-fit-width-btn');
     const rotateBtn = document.getElementById('pdf-rotate-btn');
+    const optionsBtn = document.getElementById('pdf-view-options-btn');
+    const optionsPopover = document.getElementById('pdf-options-popover');
     const host = document.getElementById('pdf-viewer-host');
 
     if (prevBtn) prevBtn.addEventListener('click', () => this.stepSpread(-1));
     if (nextBtn) nextBtn.addEventListener('click', () => this.stepSpread(1));
+
+    if (optionsBtn) {
+      optionsBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.setOptionsPopoverOpen(!this.optionsOpen);
+      });
+    }
+
+    if (optionsPopover) {
+      optionsPopover.addEventListener('click', (e) => {
+        e.stopPropagation();
+      });
+    }
+
+    document.addEventListener('click', (e) => {
+      if (!this.optionsOpen) return;
+      const target = e.target;
+      if (target && typeof target.closest === 'function' && target.closest('.pdf-options-wrap')) {
+        return;
+      }
+      this.setOptionsPopoverOpen(false);
+    });
 
     if (pageInput) {
       const commitPage = () => {
@@ -5922,7 +5975,7 @@ const pdfViewer = {
       host.addEventListener('wheel', (e) => {
         if (e.ctrlKey || e.metaKey) {
           e.preventDefault();
-          this.stepZoom(e.deltaY < 0 ? 0.12 : -0.12);
+          this.stepZoom(e.deltaY < 0 ? 0.12 : -0.12, true);
         }
       }, { passive: false });
 
@@ -5995,18 +6048,32 @@ const pdfViewer = {
     if (nextBtn) nextBtn.disabled = this.numPages <= 0 || this.currentPage >= this.numPages;
   },
 
-  updatePrefs(partial) {
+  updatePrefs(partial, { debounced = false } = {}) {
     this.prefs = savePdfViewerPrefs(partial);
+    if (this.prefs.zoomMode === 'custom') {
+      this.effectiveScale = this.prefs.scale;
+    }
     this.syncToolbarUI();
-    if (this.pdfDoc) {
+    if (!this.pdfDoc) return;
+    if (debounced) {
+      if (this.zoomTimer) clearTimeout(this.zoomTimer);
+      this.zoomTimer = setTimeout(() => {
+        this.zoomTimer = null;
+        if (this.pdfDoc) this.rebuildLayout(this.currentPage);
+      }, 90);
+    } else {
+      if (this.zoomTimer) {
+        clearTimeout(this.zoomTimer);
+        this.zoomTimer = null;
+      }
       this.rebuildLayout(this.currentPage);
     }
   },
 
-  stepZoom(delta) {
+  stepZoom(delta, debounced = false) {
     const base = this.effectiveScale || this.prefs.scale || 1.0;
     const nextScale = Math.min(4.0, Math.max(0.4, Math.round((base + delta) * 100) / 100));
-    this.updatePrefs({ zoomMode: 'custom', scale: nextScale });
+    this.updatePrefs({ zoomMode: 'custom', scale: nextScale }, { debounced });
   },
 
   stepSpread(direction) {
@@ -6058,12 +6125,12 @@ const pdfViewer = {
   },
 
   getMaxRenderedPages() {
-    return (typeof state !== 'undefined' && state.isBatterySaving) ? 8 : 12;
+    return (typeof state !== 'undefined' && state.isBatterySaving) ? 4 : 6;
   },
 
   getEffectiveDpr() {
     const raw = (typeof window !== 'undefined' && window.devicePixelRatio) ? window.devicePixelRatio : 1;
-    const cap = (typeof state !== 'undefined' && state.isBatterySaving) ? 1.5 : 2.0;
+    const cap = (typeof state !== 'undefined' && state.isBatterySaving) ? 1.5 : 1.75;
     return Math.min(raw, cap);
   },
 
@@ -6077,6 +6144,11 @@ const pdfViewer = {
     if (tl) {
       try { tl.cancel(); } catch (_) {}
       this.textLayerTasks.delete(pageNum);
+    }
+    const proxy = this.pageProxies.get(pageNum);
+    if (proxy) {
+      try { proxy.cleanup(); } catch (_) {}
+      this.pageProxies.delete(pageNum);
     }
     const slot = this.pageSlotMap.get(pageNum);
     if (slot) {
@@ -6092,7 +6164,7 @@ const pdfViewer = {
   },
 
   evictDistantPages(anchorPage = this.currentPage, maxKeep = this.getMaxRenderedPages()) {
-    const limit = Math.max(2, Number(maxKeep) || 12);
+    const limit = Math.max(2, Number(maxKeep) || 6);
     if (this.renderedPages.size <= limit) return;
     const anchor = Math.max(1, Number(anchorPage) || 1);
     const ranked = Array.from(this.renderedPages).sort((a, b) => {
@@ -6113,6 +6185,10 @@ const pdfViewer = {
       try { tl.cancel(); } catch (_) {}
     });
     this.textLayerTasks.clear();
+    this.pageProxies.forEach((proxy) => {
+      try { proxy.cleanup(); } catch (_) {}
+    });
+    this.pageProxies.clear();
     this.pageSlotMap.forEach((slot) => {
       slot.querySelectorAll('canvas').forEach((cv) => {
         cv.width = 0;
@@ -6130,9 +6206,14 @@ const pdfViewer = {
 
   async destroy() {
     this.loadToken++;
+    this.setOptionsPopoverOpen(false);
     if (this.resizeTimer) {
       clearTimeout(this.resizeTimer);
       this.resizeTimer = null;
+    }
+    if (this.zoomTimer) {
+      clearTimeout(this.zoomTimer);
+      this.zoomTimer = null;
     }
     this.cancelRenderTasks();
     this.pageSlotMap.clear();
@@ -6148,6 +6229,11 @@ const pdfViewer = {
       try { await this.pdfDoc.destroy(); } catch (_) {}
       this.pdfDoc = null;
     }
+    // PDF.js 専用ワーカーを明示終了し、閉じた後に常駐する数十MBのデコードヒープを完全解放
+    if (this.pdfWorker) {
+      try { this.pdfWorker.destroy(); } catch (_) {}
+      this.pdfWorker = null;
+    }
 
     const pagesContainer = document.getElementById('pdf-pages-container');
     if (pagesContainer) pagesContainer.innerHTML = '';
@@ -6162,7 +6248,7 @@ const pdfViewer = {
     const toolbar = document.getElementById('pdf-viewer-toolbar');
     const host = document.getElementById('pdf-viewer-host');
     const pagesContainer = document.getElementById('pdf-pages-container');
-    if (toolbar) toolbar.style.display = 'flex';
+    if (toolbar) toolbar.style.display = 'inline-flex';
     if (host) {
       host.style.display = 'block';
       host.scrollTop = 0;
@@ -6174,12 +6260,20 @@ const pdfViewer = {
       const pdfjsLib = await this.ensureLib();
       if (token !== this.loadToken) return;
 
+      const worker = typeof pdfjsLib.PDFWorker === 'function'
+        ? new pdfjsLib.PDFWorker({ name: 'horizon-pdf-worker' })
+        : null;
+      this.pdfWorker = worker;
+
       const loadingTask = pdfjsLib.getDocument({
         url,
+        worker: worker || undefined,
         cMapUrl: `https://cdn.jsdelivr.net/npm/pdfjs-dist@${PDFJS_CDN_VERSION}/cmaps/`,
         cMapPacked: true,
         standardFontDataUrl: `https://cdn.jsdelivr.net/npm/pdfjs-dist@${PDFJS_CDN_VERSION}/standard_fonts/`,
         rangeChunkSize: 65536,
+        disableAutoFetch: true,
+        disableStream: false,
         isEvalSupported: false
       });
       this.loadingTask = loadingTask;
@@ -6240,7 +6334,7 @@ const pdfViewer = {
     const hostRect = host.getBoundingClientRect();
     const scale = computePdfRenderScale({
       viewportWidth: hostRect.width || host.clientWidth || window.innerWidth,
-      viewportHeight: hostRect.height || host.clientHeight || (window.innerHeight - 110),
+      viewportHeight: hostRect.height || host.clientHeight || (window.innerHeight - 60),
       pageWidth: refW,
       pageHeight: refH,
       pageMode: this.prefs.pageMode,
@@ -6288,7 +6382,7 @@ const pdfViewer = {
     this.scrollToPage(targetPage, false);
 
     if (typeof IntersectionObserver !== 'undefined') {
-      const marginPx = (typeof state !== 'undefined' && state.isBatterySaving) ? 350 : 600;
+      const marginPx = (typeof state !== 'undefined' && state.isBatterySaving) ? 240 : 380;
       this.observer = new IntersectionObserver((entries) => {
         entries.forEach((entry) => {
           if (!entry.isIntersecting) return;
@@ -6305,9 +6399,10 @@ const pdfViewer = {
       this.pageSlotMap.forEach((slot) => this.observer.observe(slot));
     }
 
-    // 初回表示ページとその前後を即座に描画
-    const immediatePages = [targetPage, targetPage + 1, targetPage - 1, targetPage + 2]
-      .filter(p => p >= 1 && p <= this.numPages);
+    // 初回表示ページ（見開き時は2ページ分）のみ即座に描画して起動メモリ・CPUスパイクを抑制
+    const immediatePages = (this.prefs.pageMode === 'two-page' && this.numPages > 1)
+      ? [targetPage, targetPage + 1].filter(p => p >= 1 && p <= this.numPages)
+      : [targetPage];
     await Promise.all(immediatePages.map(p => this.renderPage(p, token)));
   },
 
@@ -6326,10 +6421,16 @@ const pdfViewer = {
       const pdfjsLib = await this.ensureLib();
       const page = await this.pdfDoc.getPage(pageNum);
       if (token !== this.loadToken || !slot.isConnected) return;
+      this.pageProxies.set(pageNum, page);
 
       const effectiveRotation = ((page.rotate || 0) + (rotation || 0)) % 360;
       const viewport = page.getViewport({ scale, rotation: effectiveRotation });
-      const dpr = this.getEffectiveDpr();
+      let dpr = this.getEffectiveDpr();
+      const rawPixels = viewport.width * viewport.height * dpr * dpr;
+      if (rawPixels > MAX_PDF_CANVAS_PIXELS) {
+        // 高倍率ズーム時のVRAM急増を防ぐため1ページあたりの画素数を上限内に自動調整
+        dpr = Math.max(0.75, dpr * Math.sqrt(MAX_PDF_CANVAS_PIXELS / rawPixels));
+      }
       const cssW = Math.floor(viewport.width);
       const cssH = Math.floor(viewport.height);
 
@@ -6359,6 +6460,7 @@ const pdfViewer = {
       if (token !== this.loadToken || !slot.isConnected) {
         canvas.width = 0;
         canvas.height = 0;
+        try { page.cleanup(); } catch (_) {}
         return;
       }
 
@@ -6393,6 +6495,9 @@ const pdfViewer = {
           this.textLayerTasks.delete(pageNum);
         }
       }
+
+      // 描画・テキスト抽出完了後はページ内部のデコード済み画像・オペレータキャッシュを即時解放
+      try { page.cleanup(); } catch (_) {}
     } catch (err) {
       this.renderTasks.delete(pageNum);
       if (err?.name !== 'RenderingCancelledException') {
@@ -6637,8 +6742,12 @@ function closePdfModal(preserveNav = false) {
     customPreview.style.display = 'none';
     customPreview.innerHTML = '';
   }
-  // 完全メモリ解放: PDF.js ドキュメント・描画タスク・キャンバスを破棄
-  pdfViewer.destroy();
+  // 完全メモリ解放: PDF.js ドキュメント・描画タスク・キャンバス・ワーカーを破棄し、ネイティブ側メモリもトリム
+  pdfViewer.destroy().finally(() => {
+    if (window.desktopAPI && typeof window.desktopAPI.trimMemory === 'function') {
+      window.desktopAPI.trimMemory();
+    }
+  });
   if (toolbar) toolbar.style.display = 'none';
   if (viewerHost) viewerHost.style.display = 'none';
 
@@ -6652,6 +6761,83 @@ function closePdfModal(preserveNav = false) {
 const pdfCloseBtn = document.getElementById('pdf-modal-close-btn');
 if (pdfCloseBtn) {
   pdfCloseBtn.addEventListener('click', () => closePdfModal());
+}
+
+// プレビュー中のファイルを Windows 標準共有 UI（近距離共有・他デバイス送信）で共有
+async function shareCurrentPreviewFile(fileInfo = currentPdfFile) {
+  if (!fileInfo) return { success: false, error: '共有するファイルがありません' };
+
+  // 1. Tauri ネイティブ Windows 共有 UI (IDataTransferManagerInterop)
+  if (window.desktopAPI && typeof window.desktopAPI.shareFile === 'function') {
+    try {
+      const res = await window.desktopAPI.shareFile({
+        fileId: fileInfo.id,
+        url: fileInfo.url,
+        name: fileInfo.name,
+        courseId: fileInfo.courseId
+      });
+      if (res && res.success) {
+        return res;
+      }
+      if (res && res.error) {
+        throw new Error(res.error);
+      }
+    } catch (err) {
+      // Tauri IPC 非対応環境（ブラウザ直接アクセスなど）の場合のみ Web Share API へフォールバック
+      const msg = String(err?.message || err || '');
+      if (!msg.includes('Tauri IPC unavailable')) {
+        throw err;
+      }
+    }
+  }
+
+  // 2. フォールバック: Web Share API (navigator.share)
+  if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+    let fetchUrl = fileInfo.url || '';
+    if (fileInfo.name && fetchUrl && !fetchUrl.includes('name=')) {
+      fetchUrl += (fetchUrl.includes('?') ? '&' : '?') + `name=${encodeURIComponent(fileInfo.name)}`;
+    }
+    const resp = await fetch(fetchUrl);
+    if (!resp.ok) throw new Error(`ファイル取得に失敗しました (HTTP ${resp.status})`);
+    const blob = await resp.blob();
+    const shareName = fileInfo.name || 'document.pdf';
+    const fileObj = new File([blob], shareName, { type: blob.type || 'application/octet-stream' });
+    if (typeof navigator.canShare === 'function' && !navigator.canShare({ files: [fileObj] })) {
+      throw new Error('この環境ではファイル共有に対応していません');
+    }
+    await navigator.share({
+      title: shareName,
+      files: [fileObj]
+    });
+    return { success: true, fileName: shareName };
+  }
+
+  throw new Error('この環境では標準共有機能を利用できません');
+}
+
+const pdfShareBtn = document.getElementById('pdf-modal-share-btn');
+if (pdfShareBtn) {
+  pdfShareBtn.addEventListener('click', async (e) => {
+    e.preventDefault();
+    if (!currentPdfFile) return;
+
+    const origHtml = pdfShareBtn.innerHTML;
+    pdfShareBtn.disabled = true;
+    pdfShareBtn.innerHTML = `
+      <svg class="spin" width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+      <span>準備中...</span>
+    `;
+
+    try {
+      await shareCurrentPreviewFile(currentPdfFile);
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      showToast(`共有できませんでした: ${err?.message || '不明なエラー'}`, 'error');
+    } finally {
+      pdfShareBtn.disabled = false;
+      pdfShareBtn.innerHTML = origHtml;
+    }
+  });
 }
 
 // PDFモーダル内の保存ボタン
@@ -6818,6 +7004,10 @@ window.addEventListener('keydown', (e) => {
 
     const modal = document.getElementById('pdf-modal');
     if (modal && modal.classList.contains('open')) {
+      if (pdfViewer.optionsOpen) {
+        pdfViewer.setOptionsPopoverOpen(false);
+        return;
+      }
       if (!modalNav.goBack()) {
         closePdfModal();
       }

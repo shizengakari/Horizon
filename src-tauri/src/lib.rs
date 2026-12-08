@@ -2,6 +2,7 @@ pub mod canvas;
 pub mod config;
 pub mod quarter;
 pub mod server;
+pub mod win_native;
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -173,6 +174,118 @@ fn get_power_state() -> Value {
     json!({
       "onBattery": server::check_windows_battery_power()
     })
+}
+
+#[tauri::command]
+async fn share_file(
+    app: tauri::AppHandle,
+    file_id: Option<String>,
+    url: Option<String>,
+    name: Option<String>,
+    course_id: Option<String>,
+) -> Result<Value, String> {
+    let app_state = app.state::<server::AppState>().inner().clone();
+    let staged = match server::stage_file_for_share(
+        &app_state,
+        file_id.as_deref(),
+        url.as_deref(),
+        name.as_deref(),
+        course_id.as_deref(),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            return Ok(json!({
+                "success": false,
+                "error": err
+            }));
+        }
+    };
+
+    let (staged_path, clean_name) = staged;
+    let Some(win) = app.get_webview_window("main") else {
+        return Ok(json!({
+            "success": false,
+            "error": "メインウィンドウが見つかりません"
+        }));
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let win_clone = win.clone();
+        let path_for_ui = staged_path.clone();
+        let title_for_ui = clean_name.clone();
+
+        if let Err(err) = win.run_on_main_thread(move || {
+            let res = match win_clone.hwnd() {
+                Ok(hwnd) => win_native::show_share_ui_for_file(
+                    hwnd.0 as isize,
+                    &path_for_ui,
+                    &title_for_ui,
+                ),
+                Err(e) => Err(format!("ウィンドウハンドルの取得に失敗しました: {e}")),
+            };
+            let _ = tx.send(res);
+        }) {
+            return Ok(json!({
+                "success": false,
+                "error": format!("共有UIの起動に失敗しました: {err}")
+            }));
+        }
+
+        match rx.await {
+            Ok(Ok(())) => Ok(json!({
+                "success": true,
+                "fileName": clean_name,
+                "path": staged_path.to_string_lossy()
+            })),
+            Ok(Err(err)) => Ok(json!({
+                "success": false,
+                "error": err
+            })),
+            Err(_) => Ok(json!({
+                "success": false,
+                "error": "共有UIの応答待機に失敗しました"
+            })),
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+        Ok(json!({
+            "success": false,
+            "error": "Windows 標準共有は Windows 環境でのみ利用できます",
+            "fileName": clean_name,
+            "path": staged_path.to_string_lossy()
+        }))
+    }
+}
+
+#[tauri::command]
+fn trim_memory(app: tauri::AppHandle) -> Value {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(win) = app.get_webview_window("main") {
+            let is_focused = win.is_focused().unwrap_or(true);
+            let _ = win.with_webview(move |webview| {
+                let controller = webview.controller();
+                // LOW へ切り替えて WebView2 に未使用メモリ解放を促し、フォーカス中なら通常へ戻す
+                win_native::set_webview_memory_target(&controller, true);
+                if is_focused {
+                    win_native::set_webview_memory_target(&controller, false);
+                }
+            });
+        }
+        win_native::trim_process_working_set();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+    }
+    json!({ "success": true })
 }
 
 pub async fn check_for_updates_impl(app: Option<&tauri::AppHandle>) -> Value {
@@ -649,10 +762,25 @@ fn bind_available_listener() -> StdTcpListener {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     cleanup_old_executables();
+
+    // ローカル単一ユーザー向けに軽量な Tokio ランタイム (Worker 2スレッド / Blocking 最大4スレッド) を構成してスレッド・メモリ消費を削減
+    let _tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .thread_name("horizon-worker")
+        .enable_all()
+        .build()
+        .expect("Failed to build lightweight Tokio runtime");
+    tauri::async_runtime::set(_tokio_rt.handle().clone());
+
     let std_listener = bind_available_listener();
     let port = std_listener.local_addr().map(|a| a.port()).unwrap_or(3000);
+    let server_state = server::AppState::new();
+    let maintenance_state = server_state.clone();
+    let router_state = server_state.clone();
 
     tauri::Builder::default()
+    .manage(server_state)
     .invoke_handler(tauri::generate_handler![
       select_folder,
       open_path,
@@ -661,6 +789,8 @@ pub fn run() {
       relaunch,
       get_app_info,
       get_power_state,
+      share_file,
+      trim_memory,
       check_for_updates,
       start_download_update,
       quit_and_install,
@@ -675,23 +805,24 @@ pub fn run() {
       }
 
       // Start embedded Rust Axum server on Tauri's Tokio runtime
-      let server_state = server::AppState::new();
-      let maintenance_state = server_state.clone();
       tauri::async_runtime::spawn(async move {
         let listener = tokio::net::TcpListener::from_std(std_listener)
           .expect("Failed to convert std TcpListener to tokio TcpListener");
-        let router = server::build_router(server_state);
+        let router = server::build_router(router_state);
         let _ = axum::serve(listener, router).await;
       });
 
-      // 30分ごとにメモリキャッシュの期限切れ整理と古いPDFキャッシュの自動パージを実行
+      // 30分ごとにメモリキャッシュの期限切れ整理と古いPDF・共有キャッシュの自動パージを実行
       tauri::async_runtime::spawn(async move {
         loop {
           tokio::time::sleep(Duration::from_secs(30 * 60)).await;
           maintenance_state.canvas.prune_memory_cache();
           let pdf_dir = maintenance_state.pdf_cache_dir.clone();
+          let share_dir = maintenance_state.share_staging_dir.clone();
           let _ = tokio::task::spawn_blocking(move || {
             server::clean_pdf_cache_dir(&pdf_dir);
+            server::clean_share_staging_dir(&share_dir);
+            win_native::trim_process_working_set();
           })
           .await;
         }
@@ -709,10 +840,53 @@ pub fn run() {
       #[cfg(target_os = "windows")]
       {
         win_builder = win_builder.additional_browser_args(
-          "--disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-default-apps --no-pings --js-flags=--optimize-for-size",
+          "--disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-default-apps --no-pings --disable-extensions --disable-speech-api --renderer-process-limit=1 --disk-cache-size=25165824 --media-cache-size=16777216 --disable-features=msEdgeLLM,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,AutofillServerCommunication,CertificateTransparencyComponentUpdater,BackForwardCache --js-flags=\"--optimize-for-size --max-old-space-size=256\"",
         );
       }
-      let _main_window = win_builder.build()?;
+      let main_window = win_builder.build()?;
+
+      // ウィンドウのフォーカス・最小化に応じた WebView2 省メモリ / サスペンド制御
+      #[cfg(target_os = "windows")]
+      {
+        let win_for_events = main_window.clone();
+        main_window.on_window_event(move |event| {
+          match event {
+            tauri::WindowEvent::Focused(false) => {
+              let is_min = win_for_events.is_minimized().unwrap_or(false);
+              let downloads_busy = DOWNLOADS_ACTIVE.load(Ordering::Relaxed);
+              let _ = win_for_events.with_webview(move |webview| {
+                let controller = webview.controller();
+                if is_min && !downloads_busy {
+                  win_native::try_suspend_webview(&controller);
+                } else {
+                  win_native::set_webview_memory_target(&controller, true);
+                }
+              });
+              win_native::trim_process_working_set();
+            }
+            tauri::WindowEvent::Focused(true) => {
+              let _ = win_for_events.with_webview(|webview| {
+                let controller = webview.controller();
+                win_native::resume_webview(&controller);
+              });
+            }
+            tauri::WindowEvent::Resized(_) => {
+              if win_for_events.is_minimized().unwrap_or(false)
+                && !DOWNLOADS_ACTIVE.load(Ordering::Relaxed)
+              {
+                let _ = win_for_events.with_webview(|webview| {
+                  let controller = webview.controller();
+                  win_native::try_suspend_webview(&controller);
+                });
+                win_native::trim_process_working_set();
+              }
+            }
+            _ => {}
+          }
+        });
+      }
+      #[cfg(not(target_os = "windows"))]
+      let _ = main_window;
 
       // Adaptive lightweight battery monitor (表示中30秒 / 最小化・非表示時90秒間隔でCPUウェイクアップを最小化)
       let app_handle = app.handle().clone();

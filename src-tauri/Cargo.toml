@@ -1,6 +1,6 @@
 [package]
 name = "horizon"
-version = "1.4.21"
+version = "1.4.22"
 description = "Horizon - Rust Native Desktop Client"
 authors = ["shizengakari"]
 license = "MIT"
@@ -22,9 +22,9 @@ log = "0.4"
 regex = "1.10"
 tauri = { version = "2.12.3" }
 tauri-plugin-log = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "process", "sync", "time"] }
 axum = { version = "0.7", features = ["multipart"] }
-tower-http = { version = "0.6", features = ["fs", "cors"] }
+tower-http = { version = "0.6", features = ["cors"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "multipart", "rustls-tls"] }
 futures-util = "0.3"
 tokio-util = { version = "0.7", features = ["io"] }
@@ -33,6 +33,23 @@ url = "2.5"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 open = "5"
 rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
+windows-collections = "0.3"
+windows-future = "0.3"
+windows = { version = "0.62", features = [
+    "ApplicationModel_DataTransfer",
+    "Foundation",
+    "Storage",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell",
+] }
 
 [profile.release]
 opt-level = "z"

@@ -21,9 +21,8 @@ use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use tower_http::cors::CorsLayer;
-use tower_http::services::ServeDir;
 
-pub const APP_VERSION: &str = "1.4.21";
+pub const APP_VERSION: &str = "1.4.22";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DownloadJob {
@@ -65,22 +64,29 @@ pub struct DownloadJob {
 pub struct AppState {
     pub canvas: CanvasService,
     pub pdf_cache_dir: PathBuf,
+    pub share_staging_dir: PathBuf,
     pub jobs: Arc<Mutex<Vec<DownloadJob>>>,
     pub cancelled_jobs: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl AppState {
     pub fn new() -> Self {
-        let pdf_cache_dir = get_config_dir().join("pdf_cache");
+        let base_dir = get_config_dir();
+        let pdf_cache_dir = base_dir.join("pdf_cache");
+        let share_staging_dir = base_dir.join("share_staging");
         let _ = fs::create_dir_all(&pdf_cache_dir);
+        let _ = fs::create_dir_all(&share_staging_dir);
         let dir_for_cleanup = pdf_cache_dir.clone();
+        let share_dir_for_cleanup = share_staging_dir.clone();
         std::thread::spawn(move || {
             clean_pdf_cache_dir(&dir_for_cleanup);
+            clean_share_staging_dir(&share_dir_for_cleanup);
         });
 
         Self {
             canvas: CanvasService::new(),
             pdf_cache_dir,
+            share_staging_dir,
             jobs: Arc::new(Mutex::new(Vec::new())),
             cancelled_jobs: Arc::new(Mutex::new(std::collections::HashSet::new())),
         }
@@ -149,6 +155,48 @@ pub fn clean_pdf_cache_dir(dir: &StdPath) {
         }
         let is_tmp = p.extension().and_then(|e| e.to_str()) == Some("tmp");
         if is_tmp || !is_valid_pdf_file(&p) {
+            let _ = fs::remove_file(&p);
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&p) {
+            let size = meta.len();
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            total_size = total_size.saturating_add(size);
+            files.push((p, size, modified));
+        }
+    }
+
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    for (path, size, mtime) in files {
+        let expired = now
+            .duration_since(mtime)
+            .map(|d| d.as_secs() > MAX_AGE_SECS)
+            .unwrap_or(false);
+        if expired || total_size > MAX_TOTAL_BYTES {
+            if fs::remove_file(&path).is_ok() {
+                total_size = total_size.saturating_sub(size);
+            }
+        }
+    }
+}
+
+/// 共有用一時ステージングフォルダの古いファイル (6時間超または合計150MB超) を自動整理
+pub fn clean_share_staging_dir(dir: &StdPath) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    const MAX_AGE_SECS: u64 = 6 * 60 * 60;
+    const MAX_TOTAL_BYTES: u64 = 150 * 1024 * 1024;
+    let now = SystemTime::now();
+    let mut total_size: u64 = 0;
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()) == Some("tmp") {
             let _ = fs::remove_file(&p);
             continue;
         }
@@ -289,6 +337,12 @@ static RE_FILENAME_STAR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)filename\*\s*=\s*(?:UTF-8|utf-8)?''([^;\r\n]+)").unwrap());
 static RE_FILENAME_QUOTED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)filename\s*=\s*"([^"]+)""#).unwrap());
+static RE_URL_FILE_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:[?&]id=|/files/)(\d+)").unwrap());
+static RE_URL_COURSE_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:[?&]courseId=|/courses/)(\d+)").unwrap());
+static RE_URL_VERIFIER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[?&]verifier=([a-zA-Z0-9\-_]+)").unwrap());
 static RE_DOUBLE_PDF_EXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\.(docx?|docs|docm|dotx|dotm|xlsx?|xlsm|xlsb|pptx?|pptm|ppsx|odt|ods|odp|pages|numbers|key|rtf|zip|7z|rar|tar|gz|tgz|bz2|xz|csv|tsv|txt|log|md|json|ipynb|xml|html?|css|js|ts|jsx|tsx|py|java|c|cpp|h|hpp|cs|go|rs|rb|php|sh|bat|ps1|sql|yaml|yml|toml|ini|r|tex|bib|png|jpe?g|gif|webp|svg|bmp|ico|mp4|m4v|webm|mov|mkv|avi|mp3|wav|m4a|ogg|flac|dwg|dxf|stl|obj|fbx|blend|psd|ai|eps|indd|fig|sketch|sqlite3?|db|mdb|accdb|mat|sav|dta|rds|rdata|parquet|feather|arrow|h5|hdf5|nc)\.pdf$",
@@ -961,10 +1015,8 @@ async fn api_get_file_meta(
     let raw_name = params.get("name").map(|s| s.trim().to_string());
 
     if file_id.is_empty() && !target_url.is_empty() {
-        if let Ok(re) = Regex::new(r"/files/(\d+)") {
-            if let Some(c) = re.captures(&target_url).and_then(|c| c.get(1)) {
-                file_id = c.as_str().to_string();
-            }
+        if let Some(c) = RE_URL_FILE_ID.captures(&target_url).and_then(|c| c.get(1)) {
+            file_id = c.as_str().to_string();
         }
     }
     if course_id.is_empty() && !target_url.is_empty() {
@@ -1162,19 +1214,282 @@ async fn ensure_pdf_cached(
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() < 8 || &bytes[..5] != b"%PDF-" {
-        return Err("Downloaded payload is not a valid PDF".to_string());
-    }
 
     let temp_path = state
         .pdf_cache_dir
         .join(format!("{}.{}.tmp", file_id, now_ms()));
-    tokio::fs::write(&temp_path, &bytes)
+    let mut out_file = tokio::fs::File::create(&temp_path)
         .await
         .map_err(|e| e.to_string())?;
+
+    // ストリーミング書き込み（巨大PDFでも全バイトをRAMに載せず64KBチャンクでキャッシュ生成）
+    let mut stream = resp.bytes_stream();
+    let mut header_buf: Vec<u8> = Vec::with_capacity(8);
+    let mut total_written: u64 = 0;
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(out_file);
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                return Err(e.to_string());
+            }
+        };
+        if header_buf.len() < 8 {
+            let need = (8 - header_buf.len()).min(chunk.len());
+            header_buf.extend_from_slice(&chunk[..need]);
+        }
+        if let Err(e) = out_file.write_all(&chunk).await {
+            drop(out_file);
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(e.to_string());
+        }
+        total_written += chunk.len() as u64;
+    }
+
+    let _ = out_file.flush().await;
+    drop(out_file);
+
+    if total_written < 8 || header_buf.len() < 5 || &header_buf[..5] != b"%PDF-" {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err("Downloaded payload is not a valid PDF".to_string());
+    }
+
     let _ = tokio::fs::rename(&temp_path, &cached_path).await;
     Ok(cached_path)
+}
+
+/// 共有用にローカルファイルを人間可読なファイル名でステージングする（PDFキャッシュ再利用＋ストリーミング）
+pub async fn stage_file_for_share(
+    state: &AppState,
+    raw_file_id: Option<&str>,
+    raw_url: Option<&str>,
+    raw_name: Option<&str>,
+    raw_course_id: Option<&str>,
+) -> Result<(PathBuf, String), String> {
+    let mut file_id = raw_file_id.unwrap_or("").trim().to_string();
+    let mut target_url = raw_url.unwrap_or("").trim().to_string();
+    let mut course_id = raw_course_id.unwrap_or("").trim().to_string();
+    let mut verifier = String::new();
+
+    if !target_url.is_empty() {
+        if file_id.is_empty() {
+            if let Some(c) = RE_URL_FILE_ID.captures(&target_url).and_then(|c| c.get(1)) {
+                file_id = c.as_str().to_string();
+            }
+        }
+        if course_id.is_empty() {
+            if let Some(c) = RE_URL_COURSE_ID.captures(&target_url).and_then(|c| c.get(1)) {
+                course_id = c.as_str().to_string();
+            }
+        }
+        if let Some(c) = RE_URL_VERIFIER.captures(&target_url).and_then(|c| c.get(1)) {
+            verifier = c.as_str().to_string();
+        }
+    }
+
+    let _ = fs::create_dir_all(&state.share_staging_dir);
+
+    // Fast path: 既に有効な PDF キャッシュがあれば即座に綺麗なファイル名でステージング（ネットワーク通信ゼロ）
+    if !file_id.is_empty() {
+        let cached_pdf = state.pdf_cache_dir.join(format!("{}.pdf", file_id));
+        if cached_pdf.exists() && is_valid_pdf_file(&cached_pdf) {
+            let mut clean_name = normalize_download_file_name(raw_name, None, None, Some("application/pdf"));
+            if !clean_name.to_lowercase().ends_with(".pdf") {
+                clean_name = format!("{}.pdf", clean_name);
+            }
+            let staged_path = state.share_staging_dir.join(&clean_name);
+            let _ = fs::remove_file(&staged_path);
+            if fs::hard_link(&cached_pdf, &staged_path).is_err() {
+                tokio::fs::copy(&cached_pdf, &staged_path)
+                    .await
+                    .map_err(|e| format!("共有ファイルの準備に失敗しました: {e}"))?;
+            }
+            return Ok((staged_path, clean_name));
+        }
+    }
+
+    // 一般ファイル / 未キャッシュファイルはストリーミングでステージング
+    let cfg = load_config();
+    let mut file_data: Option<Value> = None;
+    if !file_id.is_empty() {
+        if let Ok(fd) = state
+            .canvas
+            .resolve_file_download(
+                &file_id,
+                if course_id.is_empty() {
+                    None
+                } else {
+                    Some(&course_id)
+                },
+            )
+            .await
+        {
+            if let Some(u) = fd.get("url").and_then(|v| v.as_str()) {
+                target_url = u.to_string();
+            }
+            file_data = Some(fd);
+        }
+    }
+
+    // 相対APIパス (/api/files/download?...) の場合は内包された url= パラメータを取り出してから解決
+    if target_url.starts_with("/api/") {
+        let extracted_inner = url::Url::parse(&format!("http://127.0.0.1{}", target_url))
+            .ok()
+            .and_then(|u| {
+                u.query_pairs()
+                    .find(|(k, _)| k == "url")
+                    .map(|(_, v)| v.into_owned())
+            })
+            .unwrap_or_default();
+        target_url = extracted_inner;
+    }
+
+    if !target_url.is_empty() {
+        target_url = normalize_canvas_file_url(
+            &target_url,
+            &cfg.base_url,
+            if verifier.is_empty() {
+                None
+            } else {
+                Some(&verifier)
+            },
+        );
+    } else if !file_id.is_empty() && !verifier.is_empty() && !cfg.base_url.is_empty() {
+        target_url = format!(
+            "{}/files/{}/download?download_frd=1&verifier={}",
+            cfg.base_url.trim_end_matches('/'),
+            file_id,
+            urlencoding::encode(&verifier)
+        );
+    }
+
+    if target_url.is_empty() {
+        return Err("共有ファイルのダウンロードURLを解決できませんでした。".to_string());
+    }
+
+    let canvas_host = url::Url::parse(&cfg.base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_string()))
+        .unwrap_or_default();
+    let url_host = url::Url::parse(&target_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_string()))
+        .unwrap_or_default();
+
+    let mut req = state.canvas.client.get(&target_url);
+    if !canvas_host.is_empty() && canvas_host == url_host && !cfg.api_token.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", cfg.api_token));
+    }
+
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("共有ファイルの取得に失敗しました (HTTP {})", resp.status()));
+    }
+
+    let resp_disp = resp
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let resp_ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+
+    let clean_name = normalize_download_file_name(
+        raw_name,
+        file_data.as_ref(),
+        resp_disp.as_deref(),
+        Some(&resp_ct),
+    );
+
+    let staged_path = state.share_staging_dir.join(&clean_name);
+    let tmp_path = state
+        .share_staging_dir
+        .join(format!("share_{}.tmp", now_ms()));
+
+    let mut out_file = tokio::fs::File::create(&tmp_path)
+        .await
+        .map_err(|e| format!("一時ファイル作成に失敗しました: {e}"))?;
+
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(out_file);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(e.to_string());
+            }
+        };
+        if let Err(e) = out_file.write_all(&chunk).await {
+            drop(out_file);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e.to_string());
+        }
+    }
+    let _ = out_file.flush().await;
+    drop(out_file);
+
+    let _ = tokio::fs::remove_file(&staged_path).await;
+    tokio::fs::rename(&tmp_path, &staged_path)
+        .await
+        .map_err(|e| format!("共有ファイルの配置に失敗しました: {e}"))?;
+
+    Ok((staged_path, clean_name))
+}
+
+async fn api_prepare_share(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    let file_id = payload
+        .get("id")
+        .or_else(|| payload.get("fileId"))
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        });
+    let url = payload
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let name = payload
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let course_id = payload
+        .get("courseId")
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        });
+
+    match stage_file_for_share(
+        &state,
+        file_id.as_deref(),
+        url.as_deref(),
+        name.as_deref(),
+        course_id.as_deref(),
+    )
+    .await
+    {
+        Ok((path, file_name)) => Json(json!({
+            "success": true,
+            "path": path.to_string_lossy(),
+            "fileName": file_name,
+        })),
+        Err(err) => Json(json!({
+            "success": false,
+            "error": err,
+        })),
+    }
 }
 
 async fn api_download_file(
@@ -1207,24 +1522,18 @@ async fn api_download_file(
 
     if !target_url.is_empty() {
         if file_id.is_empty() {
-            if let Ok(re) = Regex::new(r"/files/(\d+)") {
-                if let Some(c) = re.captures(&target_url).and_then(|c| c.get(1)) {
-                    file_id = c.as_str().to_string();
-                }
+            if let Some(c) = RE_URL_FILE_ID.captures(&target_url).and_then(|c| c.get(1)) {
+                file_id = c.as_str().to_string();
             }
         }
         if course_id.is_empty() {
-            if let Ok(re) = Regex::new(r"/courses/(\d+)") {
-                if let Some(c) = re.captures(&target_url).and_then(|c| c.get(1)) {
-                    course_id = c.as_str().to_string();
-                }
+            if let Some(c) = RE_URL_COURSE_ID.captures(&target_url).and_then(|c| c.get(1)) {
+                course_id = c.as_str().to_string();
             }
         }
         if verifier.is_empty() {
-            if let Ok(re) = Regex::new(r"[?&]verifier=([a-zA-Z0-9\-_]+)") {
-                if let Some(c) = re.captures(&target_url).and_then(|c| c.get(1)) {
-                    verifier = c.as_str().to_string();
-                }
+            if let Some(c) = RE_URL_VERIFIER.captures(&target_url).and_then(|c| c.get(1)) {
+                verifier = c.as_str().to_string();
             }
         }
     }
@@ -1521,10 +1830,8 @@ async fn api_ensure_cache(
         .unwrap_or_else(|| "document.pdf".to_string());
 
     if file_id.is_empty() && !target_url.is_empty() {
-        if let Ok(re) = Regex::new(r"/files/(\d+)") {
-            if let Some(c) = re.captures(&target_url).and_then(|c| c.get(1)) {
-                file_id = c.as_str().to_string();
-            }
+        if let Some(c) = RE_URL_FILE_ID.captures(&target_url).and_then(|c| c.get(1)) {
+            file_id = c.as_str().to_string();
         }
     }
     if file_id.is_empty() {
@@ -1570,10 +1877,8 @@ async fn download_one_file_to_disk(
     let mut target_url = raw_url.unwrap_or("").trim().to_string();
 
     if resolved_id.is_empty() && !target_url.is_empty() {
-        if let Ok(re) = Regex::new(r"(?:[?&]id=|/files/)(\d+)") {
-            if let Some(c) = re.captures(&target_url).and_then(|c| c.get(1)) {
-                resolved_id = c.as_str().to_string();
-            }
+        if let Some(c) = RE_URL_FILE_ID.captures(&target_url).and_then(|c| c.get(1)) {
+            resolved_id = c.as_str().to_string();
         }
     }
 
@@ -2565,7 +2870,7 @@ async fn serve_embedded_or_disk(uri: axum::http::Uri) -> Response {
                 (header::CONTENT_TYPE, "text/css; charset=utf-8"),
                 (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
             ],
-            EMBED_STYLE_CSS.as_bytes().to_vec(),
+            Body::from(EMBED_STYLE_CSS),
         )
             .into_response(),
         "js/app.js" => (
@@ -2577,7 +2882,7 @@ async fn serve_embedded_or_disk(uri: axum::http::Uri) -> Response {
                 ),
                 (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
             ],
-            EMBED_APP_JS.as_bytes().to_vec(),
+            Body::from(EMBED_APP_JS),
         )
             .into_response(),
         "manifest.json" => (
@@ -2586,7 +2891,7 @@ async fn serve_embedded_or_disk(uri: axum::http::Uri) -> Response {
                 (header::CONTENT_TYPE, "application/json; charset=utf-8"),
                 (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
             ],
-            EMBED_MANIFEST_JSON.as_bytes().to_vec(),
+            Body::from(EMBED_MANIFEST_JSON),
         )
             .into_response(),
         "sw.js" => (
@@ -2598,19 +2903,19 @@ async fn serve_embedded_or_disk(uri: axum::http::Uri) -> Response {
                 ),
                 (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
             ],
-            EMBED_SW_JS.as_bytes().to_vec(),
+            Body::from(EMBED_SW_JS),
         )
             .into_response(),
         "icons/icon.png" => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "image/png")],
-            EMBED_ICON_PNG.to_vec(),
+            Body::from(EMBED_ICON_PNG),
         )
             .into_response(),
         "icons/icon.ico" | "favicon.ico" => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "image/x-icon")],
-            EMBED_ICON_ICO.to_vec(),
+            Body::from(EMBED_ICON_ICO),
         )
             .into_response(),
         "vendor/pdfjs/pdf.min.mjs" => (
@@ -2622,7 +2927,7 @@ async fn serve_embedded_or_disk(uri: axum::http::Uri) -> Response {
                 ),
                 (header::CACHE_CONTROL, "public, max-age=86400"),
             ],
-            EMBED_PDF_MJS.as_bytes().to_vec(),
+            Body::from(EMBED_PDF_MJS),
         )
             .into_response(),
         "vendor/pdfjs/pdf.worker.min.mjs" => (
@@ -2634,7 +2939,7 @@ async fn serve_embedded_or_disk(uri: axum::http::Uri) -> Response {
                 ),
                 (header::CACHE_CONTROL, "public, max-age=86400"),
             ],
-            EMBED_PDF_WORKER_MJS.as_bytes().to_vec(),
+            Body::from(EMBED_PDF_WORKER_MJS),
         )
             .into_response(),
         _ => (StatusCode::NOT_FOUND, "Not Found").into_response(),
@@ -2642,8 +2947,6 @@ async fn serve_embedded_or_disk(uri: axum::http::Uri) -> Response {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let _ = ServeDir::new(resolve_public_dir());
-
     Router::new()
         .route("/api/config", get(api_get_config).post(api_post_config))
         .route("/api/cache/clear", post(api_clear_cache))
@@ -2684,6 +2987,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/files/meta", get(api_get_file_meta))
         .route("/api/files/download", get(api_download_file))
         .route("/api/files/ensure-cache", get(api_ensure_cache))
+        .route("/api/files/prepare-share", post(api_prepare_share))
         .route("/api/media/resolve", get(api_media_resolve))
         .route("/api/files/download-single", post(api_download_single))
         .route("/api/files/download-batch", post(api_download_batch))

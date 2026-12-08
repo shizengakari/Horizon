@@ -30,7 +30,6 @@ futures-util = "0.3"
 tokio-util = { version = "0.7", features = ["io"] }
 urlencoding = "2.1"
 url = "2.5"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
 open = "5"
 rfd = "0.15"
 

@@ -122,7 +122,7 @@ impl CanvasService {
             .timeout(Duration::from_secs(25))
             .pool_max_idle_per_host(2)
             .pool_idle_timeout(Duration::from_secs(15))
-            .user_agent("Horizon-Rust/1.4.25")
+            .user_agent("Horizon-Rust/1.4.26")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 

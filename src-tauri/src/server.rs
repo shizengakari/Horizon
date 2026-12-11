@@ -22,7 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use tower_http::cors::CorsLayer;
 
-pub const APP_VERSION: &str = "1.4.25";
+pub const APP_VERSION: &str = "1.4.26";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DownloadJob {
@@ -2913,18 +2913,21 @@ async fn api_native_pdf_info(
         let key_clone = cache_key.clone();
         let path_clone = cached_path.clone();
         match tokio::task::spawn_blocking(move || {
-            crate::win_native::open_native_pdf(&key_clone, &path_clone)
+            let info = crate::win_native::open_native_pdf(&key_clone, &path_clone)?;
+            let smart = crate::pdf_engine::inspect_pdf_meta(&key_clone, &path_clone);
+            Ok::<_, String>((info, smart))
         })
         .await
         {
-            Ok(Ok(info)) => Json(json!({
+            Ok(Ok((info, smart))) => Json(json!({
                 "success": true,
                 "supported": true,
                 "cacheKey": cache_key,
                 "numPages": info.num_pages,
                 "baseWidth": info.base_width,
                 "baseHeight": info.base_height,
-                "pageSizes": info.page_sizes
+                "pageSizes": info.page_sizes,
+                "autoRotation": smart.auto_rotation
             })),
             Ok(Err(err)) => Json(json!({
                 "success": false,
@@ -3002,8 +3005,99 @@ async fn api_native_pdf_page(
     }
 }
 
+/// Rust ネイティブ pdf_oxide エンジン: 全ページ横断 Ctrl+F テキスト検索（ハイライト座標付き）
+async fn api_native_pdf_search(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let cache_key = params
+        .get("key")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let query = params
+        .get("q")
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let max_results = params
+        .get("max")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(300);
+
+    if cache_key.is_empty()
+        || cache_key.contains("..")
+        || cache_key.contains('/')
+        || cache_key.contains('\\')
+    {
+        return Json(json!({ "success": false, "error": "Invalid PDF key" }));
+    }
+
+    let fallback_path = state.pdf_cache_dir.join(format!("{}.pdf", cache_key));
+    match tokio::task::spawn_blocking(move || {
+        crate::pdf_engine::search_pdf_text(
+            &cache_key,
+            if fallback_path.exists() {
+                Some(fallback_path.as_path())
+            } else {
+                None
+            },
+            &query,
+            max_results,
+        )
+    })
+    .await
+    {
+        Ok(Ok(resp)) => Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({ "success": false }))),
+        Ok(Err(err)) => Json(json!({ "success": false, "error": err })),
+        Err(err) => Json(json!({ "success": false, "error": err.to_string() })),
+    }
+}
+
+/// Rust ネイティブ pdf_oxide エンジン: 指定ページの正規化テキストスパン一覧（軽量テキスト選択レイヤー用）
+async fn api_native_pdf_text(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let cache_key = params
+        .get("key")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let page_num = params
+        .get("page")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+
+    if cache_key.is_empty()
+        || cache_key.contains("..")
+        || cache_key.contains('/')
+        || cache_key.contains('\\')
+        || page_num == 0
+    {
+        return Json(json!({ "success": false, "spans": [] }));
+    }
+
+    let fallback_path = state.pdf_cache_dir.join(format!("{}.pdf", cache_key));
+    match tokio::task::spawn_blocking(move || {
+        crate::pdf_engine::get_page_text_spans(
+            &cache_key,
+            if fallback_path.exists() {
+                Some(fallback_path.as_path())
+            } else {
+                None
+            },
+            page_num,
+        )
+    })
+    .await
+    {
+        Ok(Ok(spans)) => Json(json!({ "success": true, "page": page_num, "spans": spans })),
+        Ok(Err(err)) => Json(json!({ "success": false, "error": err, "spans": [] })),
+        Err(err) => Json(json!({ "success": false, "error": err.to_string(), "spans": [] })),
+    }
+}
+
 async fn api_native_pdf_close() -> Json<Value> {
     crate::win_native::close_native_pdf();
+    crate::pdf_engine::close_text_session();
     crate::win_native::trim_process_working_set();
     Json(json!({ "success": true }))
 }
@@ -3289,6 +3383,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desktop/visibility", post(api_desktop_visibility))
         .route("/api/pdf/native/info", get(api_native_pdf_info))
         .route("/api/pdf/native/page", get(api_native_pdf_page))
+        .route("/api/pdf/native/search", get(api_native_pdf_search))
+        .route("/api/pdf/native/text", get(api_native_pdf_text))
         .route("/api/pdf/native/close", post(api_native_pdf_close))
         .fallback(serve_embedded_or_disk)
         .layer(DefaultBodyLimit::max(250 * 1024 * 1024))

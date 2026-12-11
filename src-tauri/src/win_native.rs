@@ -608,4 +608,41 @@ startxref\n188\n%%EOF\n";
         assert!(png.len() > 64, "Rendered PNG should not be empty");
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "Output must be a valid PNG");
     }
+
+    #[test]
+    fn test_windows_data_pdf_rotation_behavior() {
+        // Portrait MediaBox [0 0 595 842] with /Rotate 90 -> visually landscape (842 x 595)
+        let body = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Rotate 90 >>\nendobj\n\
+xref\n0 4\n\
+0000000000 65535 f \n\
+0000000009 00000 n \n\
+0000000058 00000 n \n\
+0000000115 00000 n \n\
+trailer\n<< /Size 4 /Root 1 0 R >>\n\
+startxref\n199\n%%EOF\n";
+        let tmp = std::env::temp_dir().join("horizon_winrt_rot90_test.pdf");
+        std::fs::write(&tmp, body).expect("write rot90 pdf");
+        let info = open_native_pdf("test-rot-90", &tmp).expect("open rot90 pdf");
+        println!(
+            "ROT90 NativePdfInfo: base_w={}, base_h={}",
+            info.base_width, info.base_height
+        );
+        let png = render_native_pdf_page(
+            "test-rot-90",
+            Some(&tmp),
+            1,
+            info.base_width.round() as u32,
+            info.base_height.round() as u32,
+        )
+        .expect("render rot90");
+        let png_w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+        let png_h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+        close_native_pdf();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(info.base_width > info.base_height, "/Rotate 90 portrait MediaBox should report landscape width > height");
+        assert!(png_w > png_h, "Rendered PNG should be landscape");
+    }
 }

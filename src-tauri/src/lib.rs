@@ -1,5 +1,6 @@
 pub mod canvas;
 pub mod config;
+pub mod pdf_engine;
 pub mod quarter;
 pub mod server;
 pub mod win_native;

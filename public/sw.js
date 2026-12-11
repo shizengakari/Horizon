@@ -2,7 +2,7 @@
  * Horizon - Service Worker (PWA)
  */
 
-const CACHE_NAME = 'horizon-v1.4.25';
+const CACHE_NAME = 'horizon-v1.4.26';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

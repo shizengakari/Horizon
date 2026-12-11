@@ -152,18 +152,21 @@ fn span_to_normalized(
         (raw_w, raw_h)
     };
 
-    let rel_x = span.bbox.x - llx;
-    let rel_y = span.bbox.y - lly;
+    // `page_bbox()` はテキスト行列の回転角 (`rotation_degrees`) と `/Rotate` 適用状態を
+    // 正しく合成した表示上の軸平行バウンディングボックスを返す（縦棒化バグを防止）
+    let pb = span.page_bbox();
+    let rel_x = pb.x - llx;
+    let rel_y = pb.y - lly;
     let (rx, ry, rw, rh) = if rot != 0 && span.page_rotation_applied != rot {
-        rotate_pdf_rect(rel_x, rel_y, span.bbox.width, span.bbox.height, rot, raw_w, raw_h)
+        rotate_pdf_rect(rel_x, rel_y, pb.width, pb.height, rot, raw_w, raw_h)
     } else {
-        (rel_x, rel_y, span.bbox.width, span.bbox.height)
+        (rel_x, rel_y, pb.width, pb.height)
     };
 
     let nx = (rx / disp_w).clamp(0.0, 1.0);
     let ny = (1.0 - (ry + rh) / disp_h).clamp(0.0, 1.0);
-    let nw = (rw / disp_w).clamp(0.002, 1.0 - nx);
-    let nh = (rh / disp_h).clamp(0.005, 1.0 - ny);
+    let nw = (rw / disp_w).clamp(0.004, 1.0 - nx);
+    let nh = (rh / disp_h).clamp(0.008, 1.0 - ny);
 
     // 画面上での実効テキスト角度（0 / 90 / 180 / 270）
     let visual_rot = ((span.rotation_degrees.round() as i32) - rot).rem_euclid(360) as f32;
@@ -526,15 +529,28 @@ fn build_match_rects(
         if let Some(sp) = spans.get(span_idx) {
             let start_frac = (min_ci as f32) / (total as f32);
             let end_frac = ((max_ci + 1) as f32 / (total as f32)).min(1.0);
-            let frac_span = (end_frac - start_frac).max(0.05);
-            let rx = (sp.x + sp.w * start_frac).clamp(0.0, 1.0);
-            let rw = (sp.w * frac_span).clamp(0.006, 1.0 - rx);
-            rects.push(NormalizedRect {
-                x: rx,
-                y: sp.y,
-                w: rw,
-                h: sp.h.max(0.012),
-            });
+            let frac_span = (end_frac - start_frac).max(0.04);
+            // 縦書き・90度回転テキストは Y 軸方向、通常の横書きテキストは X 軸方向に部分切り出し
+            let is_vertical_run = sp.h > sp.w * 1.5 && total > 1;
+            if is_vertical_run {
+                let ry = (sp.y + sp.h * start_frac).clamp(0.0, 1.0);
+                let rh = (sp.h * frac_span).clamp(0.01, 1.0 - ry);
+                rects.push(NormalizedRect {
+                    x: sp.x,
+                    y: ry,
+                    w: sp.w.max(0.008),
+                    h: rh,
+                });
+            } else {
+                let rx = (sp.x + sp.w * start_frac).clamp(0.0, 1.0);
+                let rw = (sp.w * frac_span).clamp(0.008, 1.0 - rx);
+                rects.push(NormalizedRect {
+                    x: rx,
+                    y: sp.y,
+                    w: rw,
+                    h: sp.h.max(0.012),
+                });
+            }
         }
     }
     rects
@@ -644,6 +660,33 @@ mod tests {
         assert_eq!(
             meta.auto_rotation, 90,
             "90deg CCW sideways text on /Rotate 0 page should auto-correct by 90deg CW"
+        );
+    }
+
+    #[test]
+    fn test_rotate90_landscape_slide_produces_horizontal_highlight() {
+        // PowerPoint 配布資料に多い「縦 MediaBox [0 0 600 800] + /Rotate 90 + 90°CCW テキスト行列」
+        // 画面上では横向きスライド (800x600) の横書きテキストとして正立表示される
+        let pdf_bytes = build_pdf_with_text(
+            "BT /F1 24 Tf 0 1 -1 0 200 100 Tm (Lecture Slide Search Target) Tj ET",
+            90,
+        );
+        let tmp = std::env::temp_dir().join("horizon_pdf_engine_rot90_hl_test.pdf");
+        std::fs::write(&tmp, pdf_bytes).expect("write rot90 slide pdf");
+
+        let meta = inspect_pdf_meta("test-rot90-hl", &tmp);
+        assert_eq!(meta.auto_rotation, 0, "Already upright via /Rotate 90");
+
+        let res = search_pdf_text("test-rot90-hl", Some(&tmp), "Search", 20).expect("search rot90");
+        close_text_session();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(res.total, 1);
+        let r = &res.matches[0].rects[0];
+        assert!(
+            r.w > r.h,
+            "Highlight on /Rotate 90 landscape slide MUST be horizontal (w > h), got {:?}",
+            r
         );
     }
 }

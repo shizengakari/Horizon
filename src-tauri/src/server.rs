@@ -22,7 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use tower_http::cors::CorsLayer;
 
-pub const APP_VERSION: &str = "1.4.26";
+pub const APP_VERSION: &str = "1.4.27";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DownloadJob {

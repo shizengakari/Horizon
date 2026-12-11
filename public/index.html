@@ -21,7 +21,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+JP:wght@400;500;700&family=Plus+Jakarta+Sans:wght@500;600;700&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="css/style.css?v=1.4.26">
+  <link rel="stylesheet" href="css/style.css?v=1.4.27">
 </head>
 <body>
   <canvas id="confetti-canvas" width="0" height="0"></canvas>
@@ -921,7 +921,7 @@
   <div class="toast-container" id="toast-container"></div>
 
   <!-- アプリケーションロジック -->
-  <script src="js/app.js?v=1.4.26"></script>
+  <script src="js/app.js?v=1.4.27"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
@@ -936,7 +936,7 @@
           }
           return;
         }
-        navigator.serviceWorker.register('/sw.js?v=1.4.26').then((reg) => {
+        navigator.serviceWorker.register('/sw.js?v=1.4.27').then((reg) => {
           reg.update().catch(() => {});
         }).catch((err) => {
           console.debug('ServiceWorker registration skipped/failed:', err);

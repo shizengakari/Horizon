@@ -4166,12 +4166,24 @@ a:hover {
 
 .pdf-page-slot {
   position: relative;
-  background: #ffffff;
+  background: #1c1d20;
   border-radius: 2px;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
   overflow: hidden;
   flex-shrink: 0;
   contain: layout style paint;
+}
+
+.pdf-page-slot.is-rendered {
+  background: #ffffff;
+}
+
+[data-theme="light"] .pdf-page-slot {
+  background: #dfe3e8;
+}
+
+[data-theme="light"] .pdf-page-slot.is-rendered {
+  background: #ffffff;
 }
 
 .pdf-page-stage {

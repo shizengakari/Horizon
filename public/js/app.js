@@ -5880,6 +5880,7 @@ const pdfViewer = {
   prefs: loadPdfViewerPrefs(),
   renderedPages: new Set(),
   inFlightPages: new Set(),
+  pendingRenderQueue: new Set(),
   intersectingPages: new Set(),
   pageProxies: new Map(),
   renderTasks: new Map(),
@@ -6261,6 +6262,15 @@ const pdfViewer = {
     if (bar) bar.hidden = false;
     if (btn) btn.classList.add('active');
     if (input) {
+      // PDF上でテキスト選択中なら検索欄に自動入力して即検索（Chrome/Edge互換の使い勝手）
+      let selected = '';
+      try {
+        selected = (window.getSelection ? window.getSelection().toString() : '').trim().replace(/\s+/g, ' ');
+      } catch (_) {}
+      if (selected && selected.length <= 80 && selected !== input.value) {
+        input.value = selected;
+        this.performSearch(selected);
+      }
       input.focus();
       input.select();
     }
@@ -6411,6 +6421,15 @@ const pdfViewer = {
       this.scrollToPage(target.page, true);
     }
     this.applySearchHighlightsToAllRendered();
+    if (target && target.page) {
+      const slot = this.pageSlotMap.get(target.page);
+      const activeHit = slot && typeof slot.querySelector === 'function'
+        ? slot.querySelector('.pdf-search-hit.active')
+        : null;
+      if (activeHit && typeof activeHit.scrollIntoView === 'function') {
+        activeHit.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
+      }
+    }
   },
 
   applySearchHighlightsToPage(pageNum) {
@@ -6517,10 +6536,64 @@ const pdfViewer = {
     return false;
   },
 
+  requestRenderPage(pageNum, token = this.loadToken) {
+    if (!this.isDocumentOpen() || token !== this.loadToken) return;
+    if (this.inFlightPages.has(pageNum) || this.renderTasks.has(pageNum)) return;
+    const slot = this.pageSlotMap.get(pageNum);
+    if (!slot) return;
+    if (this.renderedPages.has(pageNum) && this.hasLivePageVisual(slot)) return;
+    this.pendingRenderQueue.add(pageNum);
+    this.pumpRenderQueue(token);
+  },
+
+  pumpRenderQueue(token = this.loadToken) {
+    if (!this.isDocumentOpen() || token !== this.loadToken) {
+      this.pendingRenderQueue.clear();
+      return;
+    }
+    if (this.pendingRenderQueue.size === 0) return;
+
+    const maxConcurrent = (this.engine === 'native' && this.nativeKey) ? 4 : 2;
+    if (this.inFlightPages.size >= maxConcurrent) return;
+
+    // 高速スクロールで通り過ぎただけの画面外ページは描画前に間引いて CPU・バッテリー・帯域を節約
+    const keepMargin = (this.engine === 'native' && this.nativeKey)
+      ? ((typeof state !== 'undefined' && state.isBatterySaving) ? 650 : 1050)
+      : ((typeof state !== 'undefined' && state.isBatterySaving) ? 280 : 450);
+    const relevant = this.getViewportVisiblePages(keepMargin);
+    this.intersectingPages.forEach((p) => relevant.add(p));
+
+    const anchor = this.currentPage || 1;
+    const prioritized = [];
+    this.pendingRenderQueue.forEach((p) => {
+      if (relevant.size > 0 && !relevant.has(p) && Math.abs(p - anchor) > 3) {
+        this.pendingRenderQueue.delete(p);
+        return;
+      }
+      if (this.inFlightPages.has(p) || this.renderTasks.has(p)) {
+        this.pendingRenderQueue.delete(p);
+        return;
+      }
+      prioritized.push(p);
+    });
+
+    // 現在表示中のページに近いものから最優先で描画（着地先が即座に表示される）
+    prioritized.sort((a, b) => Math.abs(a - anchor) - Math.abs(b - anchor));
+
+    while (this.inFlightPages.size < maxConcurrent && prioritized.length > 0) {
+      const nextPage = prioritized.shift();
+      this.pendingRenderQueue.delete(nextPage);
+      this.renderPage(nextPage, token);
+    }
+  },
+
   ensureVisiblePagesRendered() {
     if (!this.isDocumentOpen() || this.numPages <= 0) return;
     const token = this.loadToken;
-    const marginPx = (typeof state !== 'undefined' && state.isBatterySaving) ? 220 : 340;
+    const isNativeActive = this.engine === 'native' && this.nativeKey;
+    const marginPx = isNativeActive
+      ? ((typeof state !== 'undefined' && state.isBatterySaving) ? 550 : 900)
+      : ((typeof state !== 'undefined' && state.isBatterySaving) ? 220 : 340);
     const candidates = this.getViewportVisiblePages(marginPx);
     this.intersectingPages.forEach((p) => candidates.add(p));
     // スクロール位置から取得できない環境でも現在見開きを確実に描画対象に含める
@@ -6536,9 +6609,16 @@ const pdfViewer = {
       if (!slot) return;
       if (!this.hasLivePageVisual(slot)) {
         this.renderedPages.delete(p);
-        this.renderPage(p, token);
+        if (isNativeActive) {
+          this.pendingRenderQueue.add(p);
+        } else {
+          this.renderPage(p, token);
+        }
       }
     });
+    if (isNativeActive) {
+      this.pumpRenderQueue(token);
+    }
   },
 
   syncCurrentPageFromScroll() {
@@ -6571,7 +6651,11 @@ const pdfViewer = {
   },
 
   getMaxRenderedPages() {
-    return (typeof state !== 'undefined' && state.isBatterySaving) ? 6 : 8;
+    const saving = (typeof state !== 'undefined' && state.isBatterySaving);
+    if (this.engine === 'native' && this.nativeKey) {
+      return saving ? 12 : 18;
+    }
+    return saving ? 6 : 8;
   },
 
   getEffectiveDpr() {
@@ -6609,7 +6693,9 @@ const pdfViewer = {
         img.remove();
       });
       slot.querySelectorAll('.pdf-page-stage, .pdf-search-layer, .pdf-native-text-layer, .textLayer').forEach((el) => el.remove());
+      if (slot.classList) slot.classList.remove('is-rendered');
     }
+    this.pendingRenderQueue.delete(pageNum);
     this.inFlightPages.delete(pageNum);
     this.renderedPages.delete(pageNum);
   },
@@ -6660,7 +6746,9 @@ const pdfViewer = {
         img.remove();
       });
       slot.querySelectorAll('.pdf-page-stage, .pdf-search-layer, .pdf-native-text-layer, .textLayer').forEach((el) => el.remove());
+      if (slot.classList) slot.classList.remove('is-rendered');
     });
+    this.pendingRenderQueue.clear();
     this.inFlightPages.clear();
     this.intersectingPages.clear();
     this.renderedPages.clear();
@@ -6898,14 +6986,17 @@ const pdfViewer = {
     this.scrollToPage(targetPage, false);
 
     if (typeof IntersectionObserver !== 'undefined') {
-      const marginPx = (typeof state !== 'undefined' && state.isBatterySaving) ? 240 : 380;
+      const isNativeActive = this.engine === 'native' && this.nativeKey;
+      const marginPx = isNativeActive
+        ? ((typeof state !== 'undefined' && state.isBatterySaving) ? 600 : 950)
+        : ((typeof state !== 'undefined' && state.isBatterySaving) ? 240 : 380);
       this.observer = new IntersectionObserver((entries) => {
         entries.forEach((entry) => {
           const p = parseInt(entry.target.dataset.pageNumber, 10);
           if (!Number.isFinite(p)) return;
           if (entry.isIntersecting) {
             this.intersectingPages.add(p);
-            this.renderPage(p, token);
+            this.requestRenderPage(p, token);
           } else {
             this.intersectingPages.delete(p);
           }
@@ -6988,6 +7079,9 @@ const pdfViewer = {
           img.onerror = () => reject(new Error('Native PDF page load failed'));
           img.src = pageUrl;
         });
+        if (typeof img.decode === 'function') {
+          await img.decode().catch(() => {});
+        }
 
         if (token !== this.loadToken || !slot.isConnected) {
           img.src = '';
@@ -7007,6 +7101,7 @@ const pdfViewer = {
         slot.querySelectorAll('.pdf-page-stage, .pdf-search-layer, .pdf-native-text-layer, .textLayer').forEach((el) => el.remove());
         stage.appendChild(img);
         slot.appendChild(stage);
+        if (slot.classList) slot.classList.add('is-rendered');
         this.renderedPages.add(pageNum);
         this.applySearchHighlightsToPage(pageNum);
         this.attachNativeTextLayer(pageNum, stage, unrotCssW, unrotCssH, token);
@@ -7015,6 +7110,7 @@ const pdfViewer = {
         this.renderedPages.delete(pageNum);
       } finally {
         this.inFlightPages.delete(pageNum);
+        this.pumpRenderQueue(token);
       }
       return;
     }
@@ -7079,6 +7175,7 @@ const pdfViewer = {
       });
       slot.querySelectorAll('.textLayer').forEach(el => el.remove());
       slot.appendChild(canvas);
+      if (slot.classList) slot.classList.add('is-rendered');
       // 実際に描画済み Canvas が配置されたタイミングで初めて描画完了として記録
       this.renderedPages.add(pageNum);
       this.applySearchHighlightsToPage(pageNum);
@@ -7114,6 +7211,7 @@ const pdfViewer = {
       this.renderedPages.delete(pageNum);
     } finally {
       this.inFlightPages.delete(pageNum);
+      this.pumpRenderQueue(token);
     }
   }
 };
